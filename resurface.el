@@ -8,20 +8,14 @@
 ;;; Commentary:
 ;;
 ;; resurface.el brings material back for review on a schedule, instead of
-;; leaving it to whenever you happen to remember it exists.  It offers two
-;; independent strategies, pick whichever fits what you're reviewing:
+;; leaving it to whenever you happen to remember it exists.
 ;;
-;;   - Leitner  (`resurface-leitner'): whole note files, resurfaced
-;;     on a schedule driven by a rolling FAMILIARITY signal rather than a
-;;     single pass/fail rating, see the ./docs/ for more info
-;;   - Incremental Reading (`resurface-ir', resurface-ir.el): a priority
-;;     queue of whole sources (PDFs, EPUBs, web pages) you read a little
-;;     of each day, passages you select while reading are captured,
-;;     reworded, and filed as ordinary Leitner cards under that source's
-;;     group.  Reuses the same scheduler as resurface-leitner.
+;; Leitner (`resurface-leitner'): whole note files, resurfaced on a
+;; schedule driven by a rolling FAMILIARITY signal rather than a single
+;; pass/fail rating, see the ./docs/ for more info.
 ;;
-;; Both share one JSON index file, FILES ARE NEVER MODIFIED, all
-;; scheduling metadata lives externally in `resurface-index-file'.
+;; FILES ARE NEVER MODIFIED, all scheduling metadata lives externally in
+;; the JSON index file `resurface-index-file'.
 ;;
 ;; See `resurface--leitner-decide' and `resurface--choose-next-review'
 ;; for the two functions this all runs through.
@@ -33,14 +27,7 @@
 ;;   M-x resurface-leitner-start-session    Review all due files (C-u: one group)
 ;;   M-x resurface-leitner-review-graduated Browse graduated files (C-u: one group)
 ;;
-;; Quick start: Incremental Reading (sources + capture, resurface-ir.el):
-;;   M-x resurface-ir                       Open the source-queue dashboard
-;;   M-x resurface-ir-add-source            Register a PDF/EPUB/URL, set its priority
-;;   M-x resurface-ir-start-session         Open today's sources by priority, one at a time
-;;   M-x resurface-ir-capture               Reword the active selection into a Leitner card
-;;   M-x resurface-ir-review-finished       Browse finished sources, reactivate any of them
-;;
-;; Every mode has a `?' binding for its keymap.  See README.org for the full workflow
+;; Every mode has a `?' binding for its keymap.
 ;;
 ;;; Code:
 
@@ -203,12 +190,6 @@ harder toward quiet days, 0 disables workload-awareness entirely."
 ;; :confidence and :variance are the whole state, two floats per item
 ;; regardless of how long it's existed, updated in O(1) per review
 ;; instead of a rolling history array that has to be rescanned.
-;;
-;; resurface--data  also carries a SECOND top-level key, :ir-sources, used
-;; by Incremental Reading mode (`resurface-ir.el', `resurface-enable-ir-mode').
-;; this file keeps the raw JSON sexp under :ir-sources-raw so a round-trip
-;; save/load never drops it just because that optional file wasn't required.
-;; dispatch is in `resurface--data->json-sexp'/`resurface--json-sexp->data'.
 
 (defvar resurface--data nil
   "In-memory Resurface index (Leitner groups).
@@ -799,21 +780,11 @@ ACTIVE is any non-graduated items for a group."
 (defun resurface--empty-data ()
   "Return a fresh, empty index data structure."
   (list (cons :groups           (make-hash-table :test #'equal))
-        (cons :ir-sources       nil)
-        (cons :ir-sources-raw   nil)
         (cons :dirty            nil)))
 
 (defun resurface--json-safe-alist (val)
   "Return VAL if it's usable as an alist (a proper list, including nil)."
   (if (listp val) val nil))
-
-(defun resurface--ir-sources-json-sexp-for-save ()
-  "Return the JSON sexp to write for the top-level \"ir_sources\" key.
-When `resurface-ir.el' is loaded this serialises the live source list,
-otherwise whatever was last read comes back out untouched."
-  (if (fboundp 'resurface--ir-sources->json-sexp)
-      (resurface--ir-sources->json-sexp)
-    (cdr (assq :ir-sources-raw resurface--data))))
 
 (defun resurface--data->json-sexp ()
   "Convert `resurface--data' to a JSON-encodable sexp."
@@ -844,8 +815,7 @@ otherwise whatever was last read comes back out untouched."
      (resurface--leitner-groups-ht))
     (list (cons 'version       5)
           (cons 'box_intervals resurface-leitner-intervals)
-          (cons 'groups        groups-list)
-          (cons 'ir_sources    (resurface--ir-sources-json-sexp-for-save)))))
+          (cons 'groups        groups-list))))
 
 (defun resurface--leitner-seed-confidence-from-history (history)
   "Best-effort initial EMA confidence for legacy HISTORY (newest first).
@@ -912,12 +882,6 @@ Only used once, when loading a pre-EMA (version < 5) index in
                               (cons :items items))
                  ht)))
     (list (cons :groups       ht)
-          ;; passthrough for "ir_sources", see the :ir-sources comment above
-          (cons :ir-sources (if (fboundp 'resurface--json-sexp->ir-sources)
-                                 (resurface--json-sexp->ir-sources sexp)
-                               nil))
-          (cons :ir-sources-raw (unless (fboundp 'resurface--json-sexp->ir-sources)
-                                   (cdr (assoc "ir_sources" sexp))))
           (cons :dirty        nil))))
 
 ;;;###autoload

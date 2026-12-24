@@ -16,7 +16,7 @@
 ;; This is a display-layer feature only, the buffers actual contents are
 ;; never modified by hiding or revealing, only by the explicit
 ;; `resurface-cloze-dwim' / `resurface-cloze-remove-at-point' commands
-;; Nothing here talks to `resurface--data' or the JSON index.
+;; Nothing interacts with `resurface--data' or the JSON index.
 ;;
 ;; Load automatically alongside Leitner via:
 ;;   (require 'resurface-cloze)

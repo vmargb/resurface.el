@@ -3,16 +3,15 @@
 #+DESCRIPTION: Resurface material for review using a modified Leitner box system.
 #+LICENSE: GPL-3.0-or-later
 
-Resurface is an Emacs package that keeps long-form knowledge familiar over time through scheduled rereading.
+Resurface is an Emacs package that keeps long-form linear notes familiar over time through scheduled rereading.
 
-Unlike traditional spaced repetition systems designed around flashcards, Resurface is a unique way to manage notes outside of active-recall. Particularly for the process of revising over a large collection of long linear notes, or a zettelkasten where testing yourself on the notes is not necessary.
+Unlike traditional spaced-repetition/active-recall systems, =Resurface= is designed for the process of rebuilding familiarity with large org notes that go away to die. This is *not* a flashcard app, it's rereading app for all your important notes.
 
 -----
 
 * Features
-- *Familiarity-Based Scheduling:* Rates notes by using a unique familiary-based scheduler designed for long-form material, borrowing ideaas from the Leitner box system and SM-2 algorithm.
-- *Incremental Reading (IR):* Queue PDFs, EPUBs, or URLs by priority and capture snippets to review later or create flashards.
-- *Cloze-Deletions:* Mask important text spans you want to recall with ~{{example}}~ when the cursor moves over them (or with =resurface-cloze-reveal-all=)
+- *Familiarity-Based Scheduling:* Rates notes by using a unique familiary-based scheduler designed for long-form material, borrowing ideas from the Leitner box system and SM-2 algorithm.
+- *Cloze-Deletions:* Mask important text spans you still want to recall with ~{{example}}~ when the cursor moves over them (or with =resurface-cloze-reveal-all=)
 
 -----
 
@@ -23,8 +22,7 @@ Requires Emacs 29+. Add the following to your ~init.el~:
 #+BEGIN_SRC emacs-lisp
 (use-package resurface
   :vc (:url "https://github.com/vmargb/resurface.el")
-  :bind (("C-c r l" . resurface-leitner)
-         ("C-c r i" . resurface-ir)))
+  :bind (("C-c r l" . resurface-leitner)))
 #+END_SRC
 
 -----
@@ -40,8 +38,8 @@ Requires Emacs 29+. Add the following to your ~init.el~:
 ** Feynman Attempts
 Two ways to use this, both optional at the group level:
 
-- *Forced, per-deck:* mark a group as Feynman mode from the dashboard (~F~). Every due card in that group then requires the attempt /before/ the note appears at all. Pressing ~SPC~ on the front card opens the scratch pad first with nothing to peek at. ~C-c C-c~ both saves the attempt and reveals the note, side by side.
-- *Ad-hoc, mid-review:* ~C-c l e~ while a note is open, opens a scratch buffer beside it. Write the file's main points from memory, in your own words, then compare side by side. ~C-c C-c~ appends the attempt to the end of the note under a dated ~* Feynman Attempts~ heading and closes it, ~C-c C-k~ discards it. Meant for a casual check.
+- *Forced, per-deck:* mark a group as Feynman mode from the dashboard (~F~). Every due card in that group now requires the attempt /before/ the note appears. Pressing ~SPC~ on the front card opens the scratch pad first. ~C-c C-c~ both saves the attempt and reveals the note, side by side.
+- *mid-review:* ~C-c l e~ for when you want to write a feynman attempt on a non-feynman card. 
 
 Either way, only one attempt is kept in flight, and it's cleared automatically whenever the session moves to the next card.
 
@@ -82,43 +80,6 @@ Either way, only one attempt is kept in flight, and it's cleared automatically w
 
 * Companion Modules
 
-** Incremental Reading (IR) Mode
-Register PDFs, EPUBs, or web pages as priority sources. Then extract selected text directly into new Leitner review cards.
-
-*** Dashboard Commands
-| Keybinding                       | Command                      | Description                                  |
-|----------------------------------+------------------------------+----------------------------------------------|
-| ~M-x resurface-ir~                 | ~resurface-ir~                 | Incremental reading dashboard.               |
-| ~M-x resurface-ir-add-source~      | ~resurface-ir-add-source~      | Register PDF/EPUB/URL with priority (0–100). |
-| ~M-x resurface-ir-start-session~   | ~resurface-ir-start-session~   | Open today's due sources by priority.        |
-| ~M-x resurface-ir-capture~         | ~resurface-ir-capture~         | Reword active selection into a card.         |
-| ~M-x resurface-ir-review-finished~ | ~resurface-ir-review-finished~ | Browse and restore finished sources.         |
-
-*** Reading Session Commands (~resurface-ir-reading-minor-mode~)
-- ~C-c i c~: Capture selection into a new card.
-- ~C-c i u~: Update a previous card in the same group.
-- ~C-c i d~: Done for now (reschedules source, moves to next item).
-- ~C-c i f~: Mark source fully finished.
-- ~C-c i s~: Skip without altering schedule.
-- ~C-c i q~: Quit session and save progress.
-
-*** Customization
-#+BEGIN_SRC emacs-lisp
-(setq resurface-enable-ir-mode t)
-(setq resurface-ir-capture-directory "~/notes/resurface-ir-cards/")
-(setq resurface-ir-default-priority 50)
-(setq resurface-ir-session-max-items 5)
-(setq resurface-ir-max-gap-days 14)
-(setq resurface-ir-min-gap-days 1)
-(setq resurface-ir-interval-tolerance 0.3)
-(setq resurface-ir-workload-weight 0.3)
-
-;; optional custom reader interface
-(setq resurface-ir-open-function #'my/open-with-pdf-tools-or-nov)
-#+END_SRC
-
------
-
 ** Cloze Mode
 Mask text regions formatted like ~{{cloze}}~. Text is hidden behind placeholders until the cursor moves inside.
 
@@ -145,20 +106,19 @@ Mask text regions formatted like ~{{cloze}}~. Text is hidden behind placeholders
 
 * Technical Details: How the Familiarity Scheduler Works
 
-For more information on how the scheduler works: [[./docs/familiarity-scheduler.org][docs/familiarity-scheduler]].
-A very simplified explanation of the features:
+A very simplified explanation of the scheduler:
 
 1. *Confidence Scoring:* Ratings shift a file's confidence score (-1.0 to +1.0).
 2. *Time-Aware Weighting:* Ratings after long gaps carry significantly more weight than ratings shortly after a previous review.
-3. *Gradual Promotion & Adaptive Demotion:* Files move up boxes only after reaching a confidence threshold over multiple reviews. Demotions drop files proportionally to the drop in confidence rather than resetting blindly.
-4. *Load balancing:* The system shifts reviews within a tolerance window to avoid daily review spikes.
+3. *Gradual Promotion & Adaptive Demotion:* Files move up boxes only after reaching a confidence threshold over multiple reviews. Demotions drop files proportionally to the drop in confidence rather than resetting blindly(like traditional Leitner does)
+4. *Load balancing:* The system shifts reviews using a smart day picker, to avoid daily review spikes.
 
 -----
 
 * Changelog
 - *v0.3.1:* Optional feynman-technique mode for studying hard subjects. Explain from memory in a scratchpad before revealing note.
 - *v0.3.0:* Improved with Exponential Moving Average (EMA) scheduler with time-aware confidence and adaptive demotions.
-- *v0.2.2:* Added Incremental Reading mode (~resurface-ir.el~).
+- *v0.2.2:* Incremental Reading mode (~resurface-ir.el~) added, since removed.
 - *v0.2.1:* Added Cloze deletions (~resurface-cloze.el~).
 - *v0.2.0:* Full engine rewrite around the Familiarity Scheduler.
 - *v0.1.0:* Initial release with standard Leitner mechanics.
