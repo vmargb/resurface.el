@@ -5,13 +5,15 @@
 
 Resurface is an Emacs package that keeps long-form linear notes familiar over time through scheduled *rereading*.
 
-Unlike traditional spaced-repetition/active-recall systems, =Resurface= is designed for the process of rebuilding familiarity with large org notes that go away to die. Therefore it is *not* a flashcard app, it's a rereading app for all your important notes.
+Unlike traditional spaced-repetition/active-recall systems, =Resurface= is designed for the process of rebuilding familiarity with your own personal notes that go away to die. Therefore it is *not* a flashcard app, it's a rereading app for all the important things you write.
+
+Therefore it can be /merged/ with other packages(like [[https://github.com/vmargb/atlas][atlas.el]] or [[https://github.com/protesilaos/denote][denote]]) or just vanilla org-mode. Allowing you to forget about your notes while resurface handles the rest.
 
 -----
 
 * Features
 - *Priority shelves:* Every item sits on a shelf that sets how often you'd like to see it. No confidence scores, stability or graduation.
-- *Break-tolerant:* Take a week or six months off. No due dates pile up like in anki and nothing resets, a session just serves a small batch of the stalest items.
+- *Break-tolerant:* Take a week or six months off. No due dates pile up like in anki and nothing resets. A session just serves a small batch of the stalest items.
 - *Files or headings:* Track a whole note, which splits individual Org headings that are opened and reread on their own.
 - *Your notes stay yours:* Scheduling data lives in a separate JSON file. Notes are only modified if you add a =#+LEITNER_PROMPT:= or save a Feynman attempt.
 - *Cloze-Deletions:* Mask important text spans you may still want to recall with ~{{example}}~ when the cursor moves over them (or with =resurface-cloze-reveal-all=)
@@ -30,11 +32,7 @@ Requires Emacs 29+. Add the following to your ~init.el~:
 
 -----
 
-* Core Mode
-
-The commands keep their =leitner= names, although there are no boxes any more.
-
-** Quick Start
+* Quick Start
 1. =M-x resurface-leitner-add-group= to create a group.
 2. Add notes: =M-x resurface-leitner-add-file= for a whole file (from Dired it adds all marked files), or =M-x resurface-add-org-headings= for headings.
 3. =M-x resurface-leitner-start-session= to reread (=C-u= limits it to one group).
