@@ -1,31 +1,33 @@
 ;;; resurface.el --- Resurface material for rereading and review  -*- lexical-binding: t; -*-
 ;; Author: vmargb
-;; Version: 0.3.1
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: notes, spaced-repetition, org, feynman
 ;; URL: https://github.com/vmargb/resurface.el
 
 ;;; Commentary:
 ;;
-;; resurface.el brings material back for review on a schedule, instead of
-;; leaving it to whenever you happen to remember it exists.
+;; resurface.el brings long-form notes back for rereading.  It is not a
+;; flashcard trainer: there is no mastery, no graduation, no debt pile.
 ;;
-;; Leitner (`resurface-leitner'): whole note files, resurfaced on a
-;; schedule driven by a rolling FAMILIARITY signal rather than a single
-;; pass/fail rating, see the ./docs/ for more info.
+;; Every item sits on a priority SHELF with a cadence (`resurface-shelves').
+;; An item is eligible once a full cadence has passed since you last read
+;; it.  Eligible items are ranked by staleness (time since read divided by
+;; cadence) and a session serves a small batch of the stalest.  Time off
+;; never resets anything.
 ;;
 ;; FILES ARE NEVER MODIFIED, all scheduling metadata lives externally in
 ;; the JSON index file `resurface-index-file'.
 ;;
-;; See `resurface--leitner-decide' and `resurface--choose-next-review'
-;; for the two functions this all runs through.
-;;
-;; Quick start: Leitner (whole files):
+;; Quick start:
 ;;   M-x resurface-leitner                  Open the group dashboard
 ;;   M-x resurface-leitner-add-group        Add a new group
 ;;   M-x resurface-leitner-add-file         Add current buffer's file to a group
-;;   M-x resurface-leitner-start-session    Review all due files (C-u: one group)
-;;   M-x resurface-leitner-review-graduated Browse graduated files (C-u: one group)
+;;   M-x resurface-add-org-headings         Track an Org file heading by heading
+;;   M-x resurface-add-heading-at-point     Track one heading
+;;   M-x resurface-healthcheck              Sync moved, deleted and new headings
+;;   M-x resurface-leitner-start-session    Reread a batch (C-u: one group)
+;;   M-x resurface-leitner-review-parked    Browse parked items (C-u: one group)
 ;;
 ;; Every mode has a `?' binding for its keymap.
 ;;
@@ -36,12 +38,29 @@
 (require 'json)
 (require 'tabulated-list)
 
+(declare-function dired-get-marked-files "dired")
+(declare-function org-back-to-heading "org")
+(declare-function org-entry-get "org")
+(declare-function org-get-heading "org")
+(declare-function org-link-display-format "ol")
+(declare-function org-narrow-to-subtree "org")
+(declare-function org-fold-show-context "org-fold")
+(declare-function org-fold-show-subtree "org-fold")
+(declare-function org-show-context "org")
+(declare-function org-show-subtree "org")
+(declare-function outline-next-heading "outline")
+(declare-function evil-set-initial-state "evil-core")
+(declare-function evil-make-overriding-map "evil-core")
+(declare-function evil-normalize-keymaps "evil-core")
+(declare-function evil-next-line "evil-commands")
+(declare-function evil-previous-line "evil-commands")
+
 
 ;; ===========================================================================
 ;;  Customisation
 
 (defgroup resurface nil
-  "Familiarity-based spaced repetition for note files."
+  "Spaced rereading for long-form notes."
   :group 'applications
   :prefix "leitner-")
 
@@ -52,11 +71,50 @@ Note files are never touched, so all state lives here."
   :type 'file
   :group 'resurface)
 
-(defcustom resurface-leitner-intervals [1 3 7 14 30 60 90]
-  "Ideal review interval (days) for each Leitner box.
-These are targets the scheduler aims for, not exact deadlines,
-`resurface-leitner-interval-tolerance'."
-  :type '(vector integer)
+(defcustom resurface-shelves
+  '(("pin" . 7) ("warm" . 30) ("cool" . 90) ("deep" . 240))
+  "Priority shelves as (NAME . DAYS), ordered tightest to loosest.
+DAYS is the minimum gap before an item on the shelf is offered again."
+  :type '(alist :key-type string :value-type integer)
+  :group 'resurface)
+
+(defcustom resurface-default-shelf "warm"
+  "Shelf given to newly added items."
+  :type 'string
+  :group 'resurface)
+
+(defcustom resurface-never-seen-staleness 3.0
+  "Staleness score given to items that have never been read.
+A read item scores 1.0 when it first becomes eligible and 3.0 once
+three cadences have passed.  Raise this to see new material sooner."
+  :type 'number
+  :group 'resurface)
+
+(defcustom resurface-staleness-jitter 0.1
+  "Maximum random amount added to a staleness score when queueing.
+Keeps the order from calcifying.  0 disables it."
+  :type 'number
+  :group 'resurface)
+
+(defcustom resurface-skip-days 3
+  "Days a skipped item stays out of the queue."
+  :type 'integer
+  :group 'resurface)
+
+(defcustom resurface-narrow-to-heading t
+  "Non-nil to narrow to the subtree while reviewing a heading item."
+  :type 'boolean
+  :group 'resurface)
+
+(defcustom resurface-healthcheck-auto-add nil
+  "Non-nil to add new headings of tracked files without asking."
+  :type 'boolean
+  :group 'resurface)
+
+(defcustom resurface-leitner-feynman-heading "Feynman Attempts"
+  "Org heading under which saved Feynman attempts are appended.
+Headings under it are never treated as items."
+  :type 'string
   :group 'resurface)
 
 (defcustom resurface-leitner-default-group "General"
@@ -64,112 +122,22 @@ These are targets the scheduler aims for, not exact deadlines,
   :type 'string
   :group 'resurface)
 
-(defcustom resurface-leitner-session-max-items nil
-  "Maximum number of files to queue in a single review session.
-Nil disables the cap every due file is queued"
+(defcustom resurface-leitner-session-max-items 8
+  "Maximum number of items to queue in one review session.
+Nil removes the cap and queues every eligible item."
   :type '(choice (const :tag "No limit" nil)
-                  (integer :tag "Max items per session"))
+                 (integer :tag "Max items per session"))
   :group 'resurface)
 
 ;; enable things like olivetti, writetoom etc...
 (defcustom resurface-leitner-before-review-hook nil
-  "Hook run right after a note file is revealed in a review session.")
+  "Hook run right after a note file is revealed in a review session."
+  :type 'hook
+  :group 'resurface)
 
 (defcustom resurface-leitner-after-session-hook nil
-  "Hook run immediately after a review session is fully completed.")
-
-;; ---------------------------------------------------------------------
-;;  Familiarity Scheduler tuning
-
-(defcustom resurface-leitner-ema-alpha-min 0.15
-  "Smallest EMA smoothing weight.
-used when a rating arrives right after the last one,
-little new evidence, since nothing has been forgotten yet
-`resurface--leitner-alpha'."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-ema-alpha-max 0.65
-  "Largest EMA smoothing weight.
-used when a rating arrives well after the item's ideal intervals
-strong evidence either way, having survived or failed a long gap
-`resurface--leitner-alpha'."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-min-reviews 3
-  "Base number of ratings needed since the last box move before a Box 1
-item can move again.  Scaled down for higher boxes and scaled up when
-recent ratings have been inconsistent, `resurface--leitner-required-reviews'."
-  :type 'integer
-  :group 'resurface)
-
-(defcustom resurface-leitner-min-reviews-box-decay 0.25
-  "Fraction shaved off the required-reviews count per box above Box 1.
-0.25 means Box 2 needs 75% of Box 1's requirement, Box 3 needs 75% of
-that.  Higher boxes have already proven themselves
-repeatedly and shouldn't have to re-prove it as hard."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-variance-weight 1.0
-  "How strongly rating inconsistency inflates the required-reviews count.
-Variance is normalised to [0, 1], a value of 1.0 means maximally
-inconsistent ratings can up to double how much evidence is required
-before this item's box is allowed to move."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-promote-threshold 0.80
-  "Confidence needed to promote a Box 1 item by one box.
-Promoting from the last box graduates the item instead.  The
-effective threshold decays for higher boxes,
-`resurface--leitner-promote-threshold' and
-`resurface-leitner-threshold-decay'."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-threshold-decay 0.15
-  "Exponential decay rate of the promotion threshold per box above Box 1.
-Higher boxes have already earned trust and need less confidence to
-advance further, `resurface--leitner-promote-threshold'."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-promote-threshold-floor 0.30
-  "Lower bound the decayed promotion threshold is never allowed below.
-Keeps very high boxes from becoming trivially easy to promote out of."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-demote-threshold -0.40
-  "Confidence at or below where an item should be demoted.
-How many boxes it drops is adaptive, `resurface--leitner-demote-drop'
-and `resurface-leitner-demote-max-drop'."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-demote-max-drop 3
-  "Most boxes a single demotion can drop an item by.
-A confidence right at `resurface-leitner-demote-threshold' always
-drops exactly 1 box, severity then scales up to this cap as confidence
-approaches the theoretical floor of -1.0, `resurface--leitner-demote-drop'."
-  :type 'integer
-  :group 'resurface)
-
-(defcustom resurface-leitner-interval-tolerance 0.20
-  "Fractional slack allowed around a box's ideal interval, each way.
-0.20 on a 30-day box permits scheduling anywhere from 24 to 36
-days out, whichever balances workload best."
-  :type 'float
-  :group 'resurface)
-
-(defcustom resurface-leitner-workload-weight 0.2
-  "Weight of same-day review load against deviation from the ideal date.
-Spacing cost is normalised to [0, 1] across the tolerance window,
-`resurface--leitner-choose-next-review' Higher values push
-harder toward quiet days, 0 disables workload-awareness entirely."
-  :type 'float
+  "Hook run immediately after a review session is fully completed."
+  :type 'hook
   :group 'resurface)
 
 ;; ===========================================================================
@@ -177,19 +145,19 @@ harder toward quiet days, 0 disables workload-awareness entirely."
 ;;
 ;; resurface--data  =  ((:groups . HASH-TABLE)  (:dirty . BOOL))
 ;;   HASH-TABLE  : group-name (string) -> group-alist
-;;   group-alist : ((:name . STRING) (:items . LIST-OF-ITEM-ALISTS))
-;;   item-alist  : ((:path . STRING) (:box . INT)
-;;                  (:confidence . FLOAT)   ; EMA in [-1, +1], O(1) to update
-;;                  (:variance . FLOAT)     ; EMA of squared error, in [0, 1]
-;;                  (:reviews-since-transition . INT) ; since last box move
-;;                  (:last-reviewed . INT) (:next-review . INT)
-;;                  (:added . INT)
-;;                  (:graduated . INT-OR-NIL)   ; Unix ts when graduated
-;;                  (:paused . BOOL))           ; t after a Partial rating
-;;
-;; :confidence and :variance are the whole state, two floats per item
-;; regardless of how long it's existed, updated in O(1) per review
-;; instead of a rolling history array that has to be rescanned.
+;;   group-alist : ((:name . STRING) (:items . ITEMS) (:feynman . BOOL)
+;;                  (:tracked-sources . SOURCES))
+;;   source      : ((:path . STRING) (:max-level . INT-OR-NIL)
+;;                  (:auto-sync . BOOL) (:ignored . HEADING-IDS))
+;;   item-alist  : ((:path . STRING)
+;;                  (:kind . file|heading)
+;;                  (:heading-id . STRING) (:outline-path . STRINGS)
+;;                  (:title . STRING)      ; these three for headings only
+;;                  (:shelf . STRING)
+;;                  (:last-seen . INT)     ; last completed reread, 0 = never
+;;                  (:snooze-until . INT)  ; 0 = not snoozed
+;;                  (:parked . BOOL)       ; only ever set by the user
+;;                  (:added . INT))
 
 (defvar resurface--data nil
   "In-memory Resurface index (Leitner groups).
@@ -200,6 +168,13 @@ Nil until first initialisation.")
 (defvar resurface--leitner-session nil
   "Active review session state, or nil when idle.")
 
+(defvar crm-separator)
+(defvar resurface-leitner-review-minor-mode)
+(defvar-local resurface--narrowed nil
+  "Non-nil when review mode narrowed this buffer.")
+(defvar-local resurface--leitner-gv-group nil
+  "Group name this detail view is showing.")
+
 
 ;; ====================================================================
 ;;  Small Utilities
@@ -208,17 +183,48 @@ Nil until first initialisation.")
   "Return the current time as a Unix timestamp (integer)."
   (floor (float-time)))
 
-(defun resurface--day-number (ts)
-  "Return the epoch-day number containing Unix timestamp TS."
-  (floor ts 86400))
+(defun resurface--get (item key)
+  "Return the value of KEY in ITEM."
+  (cdr (assq key item)))
 
-(defun resurface--leitner-num-boxes ()
-  "Return the number of Leitner boxes."
-  (length resurface-leitner-intervals))
+(defun resurface--heading-p (item)
+  "Non-nil when ITEM is a heading item."
+  (eq (resurface--get item :kind) 'heading))
 
-(defun resurface--leitner-box-days (box)
-  "Ideal review interval in days for BOX (1-indexed)."
-  (aref resurface-leitner-intervals (1- box)))
+(defun resurface--item-key (item)
+  "Primary key of ITEM: (PATH . HEADING-ID), the id nil for files."
+  (cons (resurface--get item :path) (resurface--get item :heading-id)))
+
+(defun resurface--item-name (item)
+  "Short name of ITEM: heading title or file name."
+  (if (resurface--heading-p item)
+      (resurface--get item :title)
+    (file-name-nondirectory (resurface--get item :path))))
+
+(defun resurface--item-label (item)
+  "Name of ITEM for list views, with the file for headings."
+  (if (resurface--heading-p item)
+      (format "%s  (%s)" (resurface--item-name item)
+              (file-name-nondirectory (resurface--get item :path)))
+    (resurface--item-name item)))
+
+(defun resurface--shelf-names ()
+  "Configured shelf names, tightest first."
+  (mapcar #'car resurface-shelves))
+
+(defun resurface--shelf-days (shelf)
+  "Cadence in days of SHELF, using the default shelf if SHELF is unknown."
+  (or (cdr (assoc shelf resurface-shelves))
+      (cdr (assoc resurface-default-shelf resurface-shelves))
+      30))
+
+(defun resurface--shelf-move (shelf step)
+  "Return the shelf STEP tiers looser than SHELF (negative is tighter)."
+  (let* ((names (resurface--shelf-names))
+         (pos (or (seq-position names shelf)
+                  (seq-position names resurface-default-shelf)
+                  0)))
+    (nth (max 0 (min (1- (length names)) (+ pos step))) names)))
 
 (defun resurface--format-ts (ts)
   "Format Unix timestamp TS as YYYY-MM-DD, or \"Never\" for 0 or nil."
@@ -266,13 +272,6 @@ When MATCH-ID is non-nil, only pairs whose id is `equal' to it are kept."
           (funcall pred (cdr pair))))
    (resurface--collection-all-pairs table)))
 
-(defun resurface--collection-top-overdue-pairs (pairs overdue-fn n)
-  "Return the N most overdue of PAIRS, ranked by OVERDUE-FN on each item."
-  (seq-take
-   (sort (copy-sequence pairs)
-         (lambda (a b) (> (funcall overdue-fn (cdr a)) (funcall overdue-fn (cdr b)))))
-   n))
-
 (defun resurface--build-item (item &rest overrides)
   "Copy ITEM with OVERRIDES (a :key value plist) applied."
   (let ((new (copy-alist item)))
@@ -284,318 +283,112 @@ When MATCH-ID is non-nil, only pairs whose id is `equal' to it are kept."
 
 
 ;; ===========================================================================
-;;  Scheduling Engine
+;;  Scheduling: shelves + staleness
 ;;
-;; Two pieces, both independent: a confidence engine (an O(1) EMA
-;; over ratings -> a score -> promote/demote/graduate, demotion severity
-;; itself adaptive) and a day-picker (ideal interval + current workload
-;; -> an actual date).  Leitner uses both directly.
+;; Nothing stores a due date, so there is no backlog to accumulate.  An
+;; item is either eligible or not, and eligible items compete on staleness.
 
-(defun resurface--ema-alpha (delta-days alpha-min alpha-max tau)
-  "Time-aware EMA smoothing weight for a gap of DELTA-DAYS since review.
-Saturates from ALPHA-MIN (reviewed almost immediately, nothing proven
-yet) toward ALPHA-MAX (reviewed after a full TAU day gap or more, real
-evidence about retention either way).  Nil or non-positive DELTA-DAYS
-(first ever rating, nothing to protect) yields ALPHA-MAX outright."
-  (if (or (null delta-days) (<= delta-days 0))
-      alpha-max
-    (+ alpha-min (* (- alpha-max alpha-min)
-                     (- 1.0 (exp (- (/ delta-days (max 0.0001 tau)))))))))
+(defun resurface--item-eligible-p (item &optional now)
+  "Non-nil when ITEM may be offered at time NOW."
+  (let ((now (or now (resurface--now)))
+        (seen (resurface--get item :last-seen)))
+    (and (not (resurface--get item :parked))
+         (>= now (resurface--get item :snooze-until))
+         (or (= seen 0)
+             (>= (- now seen)
+                 (* (resurface--shelf-days (resurface--get item :shelf))
+                    86400))))))
 
-(defun resurface--ema-update (prev-confidence prev-variance rating alpha)
-  "Return (NEW-CONFIDENCE . NEW-VARIANCE), an O(1) update of both EMAs.
-RATING is +1 or -1, ALPHA the time-aware weight for this step,
-Variance tracks how far RATING fell from the standing prediction,
-normalised to [0, 1], and feeds `resurface--required-evidence'
-so inconsistent ratings demand more evidence before a box is allowed to move."
-  (let* ((err      (- rating prev-confidence))
-         (new-conf (+ prev-confidence (* alpha err)))
-         (new-var  (+ (* (- 1.0 alpha) prev-variance) (* alpha (/ (* err err) 4.0)))))
-    (cons (max -1.0 (min 1.0 new-conf))
-          (max 0.0 (min 1.0 new-var)))))
+(defun resurface--item-staleness (item &optional now)
+  "Cadences elapsed since ITEM was last read, or the never-seen score."
+  (let ((seen (resurface--get item :last-seen)))
+    (if (= seen 0)
+        (float resurface-never-seen-staleness)
+      (/ (- (or now (resurface--now)) seen)
+         (* 86400.0 (resurface--shelf-days (resurface--get item :shelf)))))))
 
-(defun resurface--required-evidence (box variance base-reviews box-decay variance-weight)
-  "Minimum ratings needed since the last box move before BOX can move again.
-Shrinks geometrically with BOX by BOX-DECAY (an item several boxes up
-has already proven itself repeatedly) and grows with VARIANCE, scaled
-by VARIANCE-WEIGHT (inconsistent recent ratings need more evidence
-before the trend is trusted).  Always at least 1."
-  (let* ((base   (* base-reviews (expt (- 1.0 box-decay) (max 0 (1- box)))))
-         (scaled (* base (+ 1.0 (* variance-weight variance)))))
-    (max 1 (round scaled))))
+(defun resurface--item-days-until-eligible (item)
+  "Whole and fractional days until unparked ITEM becomes eligible."
+  (let* ((seen (resurface--get item :last-seen))
+         (ready (max (resurface--get item :snooze-until)
+                     (if (= seen 0) 0
+                       (+ seen (* 86400 (resurface--shelf-days
+                                         (resurface--get item :shelf))))))))
+    (max 0.0 (/ (- ready (resurface--now)) 86400.0))))
 
-(defun resurface--promote-threshold (box base-threshold decay floor)
-  "Confidence needed to promote out of BOX.
-Decays exponentially by DECAY per box above Box 1 from BASE-THRESHOLD,
-floored at FLOOR so high boxes never become trivially easy to clear."
-  (max floor (* base-threshold (exp (- (* decay (max 0 (1- box))))))))
+(defun resurface--item-snoozed-p (item)
+  "Non-nil when ITEM is currently snoozed."
+  (> (resurface--get item :snooze-until) (resurface--now)))
 
-(defun resurface--demote-drop (confidence demote-threshold max-drop)
-  "Boxes to drop for CONFIDENCE at or below DEMOTE-THRESHOLD.
-Severity scales linearly from 1 box right at the threshold up to
-MAX-DROP boxes as CONFIDENCE approaches the theoretical floor of -1.0,
-so one bad session costs little but a run of failures can send an item
-back near Box 1 in a single hit."
-  (let* ((span      (max 0.0001 (- demote-threshold -1.0)))
-         (overshoot (/ (max 0.0 (- demote-threshold confidence)) span))
-         (severity  (min 1.0 overshoot)))
-    (max 1 (round (+ 1.0 (* severity (1- max-drop)))))))
-
-(defun resurface--confidence-decide
-    (confidence variance reviews old-box last-box
-     required-n promote-th demote-th max-drop)
-  "Return (ACTION . NEW-BOX) for CONFIDENCE/VARIANCE at OLD-BOX of LAST-BOX.
-REVIEWS must be at least REQUIRED-N before acting either way.  ACTION
-is one of `demote', `promote', `graduate', or `remain'."
-  (if (< reviews required-n)
-      (cons 'remain old-box)
-    (cond
-     ((<= confidence demote-th)
-      (cons 'demote (max 1 (- old-box (resurface--demote-drop confidence demote-th max-drop)))))
-     ((>= confidence promote-th)
-      (if (= old-box last-box) (cons 'graduate old-box) (cons 'promote (1+ old-box))))
-     (t (cons 'remain old-box)))))
-
-(defun resurface--day-loads (pairs due-ts-fn exclude-p)
-  "Hash-table of epoch-day -> how many PAIRS are next due that day.
-DUE-TS-FN maps an item to its next-review ts, or nil."
-  (let ((loads (make-hash-table :test #'eql)))
-    (dolist (pair pairs)
-      (unless (funcall exclude-p pair)
-        (let ((ts (funcall due-ts-fn (cdr pair))))
-          (when (and ts (> ts 0))
-            (let ((day (resurface--day-number ts)))
-              (puthash day (1+ (or (gethash day loads) 0)) loads))))))
-    loads))
-
-(defun resurface--choose-next-review (ideal-days tolerance workload-weight loads)
-  "Pick a Unix ts around IDEAL-DAYS out, balancing spacing against LOADS.
-Considers every day within TOLERANCE of IDEAL-DAYS and prefers one both
-close to ideal and lightly loaded, weighted by WORKLOAD-WEIGHT."
-  (let* ((slack (max 0 (round (* ideal-days tolerance))))
-         (lo    (max 1 (- ideal-days slack)))
-         (hi    (+ ideal-days slack))
-         (today (resurface--day-number (resurface--now)))
-         best best-cost)
-    (cl-loop for offset from lo to hi do
-      (let* ((day     (+ today offset))
-             (load    (or (gethash day loads) 0))
-             (spacing (if (> slack 0) (/ (float (- offset ideal-days)) slack) 0.0))
-             (cost    (+ (* spacing spacing) (* workload-weight load))))
-        (when (or (null best-cost)
-                  (< cost best-cost)
-                  (and (= cost best-cost) best (< (abs (- offset ideal-days)) (abs (- best ideal-days)))))
-          (setq best offset best-cost cost))))
-    (* (+ today best) 86400)))
-
-(defun resurface--item-due-p (finished next-review)
-  "Non-nil when an item is due: not FINISHED and NEXT-REVIEW has passed."
-  (and (not finished) (or (null next-review) (= next-review 0)
-                           (<= next-review (resurface--now)))))
-
-(defun resurface--item-days-until-due (next-review)
-  "Days until NEXT-REVIEW.  Negative = overdue, 0 = never reviewed."
-  (if (or (null next-review) (= next-review 0)) 0.0
-    (/ (- next-review (resurface--now)) 86400.0)))
-
-;; ---------------------------------------------------------------------
-;;  Leitner instantiation
-
-(defun resurface--leitner-alpha (box delta-days)
-  "Time-aware EMA weight for a rating landing DELTA-DAYS after the last one.
-Uses BOX's own ideal interval as the natural time-scale
-`resurface--leitner-box-days', so reviewing right on schedule lands
-comfortably mid-range between the alpha bounds, reviewing early barely
-moves confidence, and reviewing late moves it hard."
-  (resurface--ema-alpha delta-days
-                         resurface-leitner-ema-alpha-min
-                         resurface-leitner-ema-alpha-max
-                         (float (resurface--leitner-box-days box))))
-
-(defun resurface--leitner-required-reviews (box variance)
-  "See `resurface--required-evidence', using Leitner's tuning knobs."
-  (resurface--required-evidence
-   box variance resurface-leitner-min-reviews
-   resurface-leitner-min-reviews-box-decay resurface-leitner-variance-weight))
-
-(defun resurface--leitner-promote-threshold (box)
-  "`resurface--promote-threshold' for BOX, using Leitner's tuning knobs."
-  (resurface--promote-threshold
-   box resurface-leitner-promote-threshold
-   resurface-leitner-threshold-decay resurface-leitner-promote-threshold-floor))
-
-(defun resurface--leitner-demote-drop (confidence)
-  "`resurface--demote-drop' using CONFIDENCE, using Leitner's tuning knobs."
-  (resurface--demote-drop
-   confidence resurface-leitner-demote-threshold resurface-leitner-demote-max-drop))
-
-(defun resurface--leitner-decide (confidence variance reviews old-box last-box)
-  "`resurface--confidence-decide', using Leitner's thresholds.
-Threshold and required-evidence values are themselves box/variance
-dependent, so they're resolved here rather than passed as constants."
-  (resurface--confidence-decide
-   confidence variance reviews old-box last-box
-   (resurface--leitner-required-reviews old-box variance)
-   (resurface--leitner-promote-threshold old-box)
-   resurface-leitner-demote-threshold
-   resurface-leitner-demote-max-drop))
-
-(defun resurface--leitner-day-loads (exclude-path)
-  "Day-loads across every active item except EXCLUDE-PATH."
-  (resurface--day-loads
-   (resurface--leitner-all-pairs)
-   (lambda (item) (cdr (assq :next-review item)))
-   (lambda (pair) (or (equal (cdr (assq :path (cdr pair))) exclude-path)
-                       (cdr (assq :graduated (cdr pair)))))))
-
-(defun resurface--leitner-choose-next-review (box exclude-path)
-  "Pick BOX's next review date, workload-balanced, `resurface--choose-next-review'."
-  (resurface--choose-next-review
-   (resurface--leitner-box-days box) resurface-leitner-interval-tolerance
-   resurface-leitner-workload-weight (resurface--leitner-day-loads exclude-path)))
+(defun resurface--rank-pairs (pairs)
+  "Return PAIRS sorted stalest first, with a little random jitter."
+  (let* ((now (resurface--now))
+         (scored
+          (mapcar (lambda (pair)
+                    (cons (+ (resurface--item-staleness (cdr pair) now)
+                             (* resurface-staleness-jitter
+                                (/ (random 1000) 1000.0)))
+                          pair))
+                  pairs)))
+    (mapcar #'cdr (sort scored (lambda (a b) (> (car a) (car b)))))))
 
 
 ;; ===========================================================================
 ;;  Item Lifecycle
 
 (defun resurface--leitner-make-item (path)
-  "Return a fresh item-alist for PATH placed in Box 1, due immediately."
-  (list (cons :path          (expand-file-name path))
-        (cons :box           1)
-        (cons :confidence     0.0)
-        (cons :variance       0.0)
-        (cons :reviews-since-transition 0)
-        (cons :last-reviewed 0)
-        (cons :next-review   0)
-        (cons :added         (resurface--now))
-        (cons :graduated     nil)
-        (cons :paused        nil)))
+  "Return a fresh, never-seen item-alist for PATH."
+  (list (cons :path         (expand-file-name path))
+        (cons :kind         'file)
+        (cons :heading-id   nil)
+        (cons :outline-path nil)
+        (cons :title        nil)
+        (cons :shelf        resurface-default-shelf)
+        (cons :last-seen    0)
+        (cons :snooze-until 0)
+        (cons :parked       nil)
+        (cons :added        (resurface--now))))
 
-(defun resurface--leitner-item-graduated-p (item)
-  "Non-nil when ITEM has been graduated (fully mastered)."
-  (cdr (assq :graduated item)))
-
-(defun resurface--leitner-item-paused-p (item)
-  "Non-nil when ITEM was last rated Partial."
-  (cdr (assq :paused item)))
-
-(defun resurface--leitner-item-due-p (item)
-  "Non-nil when ITEM is due.  Graduated items never are."
-  (resurface--item-due-p (resurface--leitner-item-graduated-p item)
-                          (cdr (assq :next-review item))))
-
-(defun resurface--leitner-item-days-until-due (item)
-  "Days until ITEM is next due; see `resurface--item-days-until-due'."
-  (resurface--item-days-until-due (cdr (assq :next-review item))))
-
-(defun resurface--leitner-item-confidence (item)
-  "Return ITEM's current confidence score, a stored EMA (O(1) to read)."
-  (cdr (assq :confidence item)))
-
-(defun resurface--leitner-item-confidence-str (item)
-  "ITEM's confidence as a short string, or \"—\" if never reviewed."
-  (if (= (cdr (assq :last-reviewed item)) 0)
-      "—"
-    (format "%+.2f" (cdr (assq :confidence item)))))
-
-(defun resurface--leitner-item-evidence-str (item)
-  "ITEM's progress toward its next possible box move, e.g. \"2/3\"."
-  (let* ((box  (cdr (assq :box item)))
-         (var  (cdr (assq :variance item)))
-         (n    (cdr (assq :reviews-since-transition item)))
-         (need (resurface--leitner-required-reviews box var)))
-    (format "%d/%d" (min n need) need)))
-
-(defun resurface--leitner-item-evidence-note (item)
-  "Return a plain-language sentence about ITEM's evidence state."
-  (let* ((box  (cdr (assq :box item)))
-         (var  (cdr (assq :variance item)))
-         (n    (cdr (assq :reviews-since-transition item)))
-         (need (resurface--leitner-required-reviews box var)))
-    (if (< n need)
-        (format "%d of %d ratings collected since the last move, %d more before this can move box"
-                n need (- need n))
-      (format "%d of %d ratings collected, every review re-evaluates the box now"
-              n need))))
-
-(defun resurface--leitner-outcome-label (outcome old-item new-item)
-  "Human-readable line describing what OUTCOME did, from OLD-ITEM to NEW-ITEM."
-  (pcase outcome
-    ((or 'familiar 'unfamiliar)
-     (let* ((old-box  (cdr (assq :box old-item)))
-            (new-box  (cdr (assq :box new-item)))
-            (grad-now (and (cdr (assq :graduated new-item))
-                           (not (cdr (assq :graduated old-item)))))
-            (n        (cdr (assq :reviews-since-transition new-item)))
-            (need     (resurface--leitner-required-reviews
-                       new-box (cdr (assq :variance new-item))))
-            (verb     (if (eq outcome 'familiar) "Familiar" "Unfamiliar")))
-       (cond
-        (grad-now (propertize (format "%s -> Graduated! Removed from active queue." verb)
-                              'face 'success))
-        ((/= new-box old-box)
-         (format "%s -> confidence %s crossed the line: Box %d -> %d (evidence reset)"
-                 verb (resurface--leitner-item-confidence-str new-item) old-box new-box))
-        ((>= n need)
-         (format "%s -> confidence %s, not decisive enough, Box %d unchanged"
-                 verb (resurface--leitner-item-confidence-str new-item) new-box))
-        (t
-         (format "%s -> still building evidence (%d/%d), Box %d unchanged"
-                 verb n need new-box)))))
-    ('partial (propertize "Paused, due again tomorrow" 'face 'font-lock-doc-face))
-    ('revised (propertize "Revised, box unchanged" 'face 'font-lock-doc-face))
-    ('skip "Skipped")))
+(defun resurface--leitner-item-parked-p (item)
+  "Non-nil when ITEM is parked."
+  (resurface--get item :parked))
 
 (defun resurface--leitner-item-rate (item outcome)
   "Return a NEW item-alist for ITEM rated with OUTCOME.
-OUTCOME is `familiar', `unfamiliar', `reset', `skip', `partial' (paused), or
-`revised' (box untouched, but counts as a completed review today)."
-  (let* ((path      (cdr (assq :path item)))
-         (old-box   (cdr (assq :box item)))
-         (last-box  (resurface--leitner-num-boxes))
-         (last-rev  (cdr (assq :last-reviewed item)))
-         (now       (resurface--now)))
+OUTCOME is `reread' (or `familiar'), `revised', `bump-up' (tighter
+shelf), `bump-down' (looser shelf), `partial', `skip', `park',
+`unpark' or `reset'."
+  (let ((now (resurface--now)))
     (pcase outcome
-      ((or 'familiar 'unfamiliar)
-       (let* ((rating     (if (eq outcome 'familiar) 1 -1))
-              (delta-days (if (> last-rev 0) (/ (- now last-rev) 86400.0) nil))
-              (alpha      (resurface--leitner-alpha old-box delta-days))
-              (updated    (resurface--ema-update
-                           (cdr (assq :confidence item)) (cdr (assq :variance item))
-                           rating alpha))
-              (new-conf   (car updated))
-              (new-var    (cdr updated))
-              (reviews    (1+ (cdr (assq :reviews-since-transition item))))
-              (decision   (resurface--leitner-decide new-conf new-var reviews old-box last-box))
-              (action     (car decision))
-              (new-box    (cdr decision)))
-         (if (eq action 'graduate)
-             (resurface--build-item item
-               :confidence   new-conf
-               :variance     new-var
-               :reviews-since-transition 0
-               :last-reviewed now :graduated now :paused nil)
-           (resurface--build-item item
-             :box          new-box
-             :confidence   new-conf
-             :variance     new-var
-             :reviews-since-transition (if (memq action '(promote demote)) 0 reviews)
-             :last-reviewed now
-             :graduated    nil
-             :paused       nil
-             :next-review  (resurface--leitner-choose-next-review new-box path)))))
-      ('reset
-       (resurface--build-item item
-         :box 1 :confidence 0.0 :variance 0.0 :reviews-since-transition 0
-         :graduated nil :paused nil :next-review now))
-      ('skip item)
-      ('partial
-       (resurface--build-item item
-         :last-reviewed now :paused t :next-review (+ now 86400)))
-      ('revised
-       (resurface--build-item item
-         :last-reviewed now :paused nil
-         :next-review (resurface--leitner-choose-next-review old-box path))))))
+      ((or 'reread 'familiar 'revised)
+       (resurface--build-item item :last-seen now :snooze-until 0))
+      ((or 'bump-up 'bump-down)
+       (resurface--build-item
+        item
+        :shelf (resurface--shelf-move (resurface--get item :shelf)
+                                      (if (eq outcome 'bump-up) -1 1))
+        :last-seen now :snooze-until 0))
+      ('partial (resurface--build-item item :snooze-until (+ now 86400)))
+      ('skip (resurface--build-item
+              item :snooze-until (+ now (* resurface-skip-days 86400))))
+      ('park (resurface--build-item item :parked t))
+      ('unpark (resurface--build-item item :parked nil))
+      ('reset (resurface--build-item
+               item :last-seen 0 :snooze-until 0 :parked nil))
+      (_ (error "Resurface: unknown outcome %S" outcome)))))
+
+(defun resurface--leitner-outcome-label (outcome new-item)
+  "Human-readable line describing what OUTCOME did to give NEW-ITEM."
+  (let ((shelf (resurface--get new-item :shelf)))
+    (pcase outcome
+      ((or 'reread 'familiar)
+       (format "Reread, back in about %d days" (resurface--shelf-days shelf)))
+      ('revised (format "Revised, stays on %s" shelf))
+      ((or 'bump-up 'bump-down)
+       (format "Now on %s (every %d days)" shelf (resurface--shelf-days shelf)))
+      ('partial "Paused, offered again tomorrow")
+      ('skip (format "Skipped for %d days" resurface-skip-days))
+      ('park "Parked"))))
 
 
 ;; ===========================================================================
@@ -606,7 +399,7 @@ OUTCOME is `familiar', `unfamiliar', `reset', `skip', `partial' (paused), or
 Looks for #+LEITNER_PROMPT: first, then falls back to #+TITLE:."
   (when (file-exists-p path)
     (with-temp-buffer
-      (insert-file-contents path nil 1 1000)
+      (insert-file-contents path nil 0 1000)
       (goto-char (point-min))
       (cond
        ((re-search-forward "^#\\+LEITNER_PROMPT:\\s-*\\(.*\\)$" nil t)
@@ -663,9 +456,16 @@ so Denote's lowercase #+title: is handled too)."
 (defun resurface--leitner-get-or-create-group (name)
   "Return the group alist for NAME, creating it if it does not exist."
   (or (resurface--leitner-get-group name)
-      (let ((g (list (cons :name name) (cons :items nil) (cons :feynman nil))))
+      (let ((g (list (cons :name name) (cons :items nil) (cons :feynman nil)
+                     (cons :tracked-sources nil))))
         (puthash name g (resurface--leitner-groups-ht))
         g)))
+
+(defun resurface--group-put (group key value)
+  "Set KEY to VALUE in GROUP, mutating it in place."
+  (if (assq key group)
+      (setcdr (assq key group) value)
+    (nconc group (list (cons key value)))))
 
 (defun resurface--leitner-group-feynman-p (gname)
   "Non-nil if group GNAME has Feynman mode enabled."
@@ -674,18 +474,15 @@ so Denote's lowercase #+title: is handled too)."
 (defun resurface--leitner-set-group-feynman (gname value)
   "Set GNAME's Feynman-mode flag to VALUE (mutates in-place)."
   (let ((g (resurface--leitner-get-group gname)))
-    (when g
-      (if (assq :feynman g)
-          (setcdr (assq :feynman g) value)
-        (nconc g (list (cons :feynman value)))))))
+    (when g (resurface--group-put g :feynman value))))
 
 (defun resurface--leitner-group-items (name)
   "Return the items list for group NAME (may be nil)."
   (cdr (assq :items (resurface--leitner-get-group name))))
 
-(defun resurface--leitner-find-item (group-name path)
-  "Return the item in GROUP-NAME with :path PATH, or nil."
-  (seq-find (lambda (it) (equal (cdr (assq :path it)) path))
+(defun resurface--leitner-find-item (group-name key)
+  "Return the item in GROUP-NAME with KEY, or nil."
+  (seq-find (lambda (it) (equal (resurface--item-key it) key))
             (resurface--leitner-group-items group-name)))
 
 ;; setcdr+assq mutates in-place: gethash returns the actual cons-cell list
@@ -702,12 +499,29 @@ so Denote's lowercase #+title: is handled too)."
   (resurface--leitner-set-group-items
    group-name (cons item (resurface--leitner-group-items group-name))))
 
-(defun resurface--leitner-replace-item (group-name path new-item)
-  "Replace the item with :path = PATH in GROUP-NAME with NEW-ITEM."
+(defun resurface--leitner-replace-item (group-name key new-item)
+  "Replace the item with KEY in GROUP-NAME with NEW-ITEM."
   (resurface--leitner-set-group-items
    group-name
-   (mapcar (lambda (it) (if (equal (cdr (assq :path it)) path) new-item it))
+   (mapcar (lambda (it)
+             (if (equal (resurface--item-key it) key) new-item it))
            (resurface--leitner-group-items group-name))))
+
+(defun resurface--remove-item (group-name key)
+  "Remove the item with KEY from GROUP-NAME."
+  (resurface--leitner-set-group-items
+   group-name
+   (seq-remove (lambda (it) (equal (resurface--item-key it) key))
+               (resurface--leitner-group-items group-name))))
+
+(defun resurface--remove-path (group-name path)
+  "Remove every item and tracked source for PATH from GROUP-NAME."
+  (resurface--leitner-set-group-items
+   group-name
+   (seq-remove (lambda (it) (equal (resurface--get it :path) path))
+               (resurface--leitner-group-items group-name)))
+  (when (resurface--group-source group-name path)
+    (resurface--put-source group-name path nil)))
 
 (defun resurface--mark-dirty ()
   "Mark the index as having an unsaved change."
@@ -724,49 +538,34 @@ so Denote's lowercase #+title: is handled too)."
   (resurface--collection-all-pairs (resurface--leitner-groups-ht)))
 
 (defun resurface--leitner-due-pairs (&optional group-name)
-  "Due (group-name . item-alist) pairs, optionally filtered to GROUP-NAME."
+  "Eligible (group . item) pairs, optionally only from GROUP-NAME."
   (resurface--collection-filter-pairs
-   (resurface--leitner-groups-ht) #'resurface--leitner-item-due-p group-name))
+   (resurface--leitner-groups-ht) #'resurface--item-eligible-p group-name))
 
-;; ranks items only for `resurface-leitner-session-max-items', it has no
-;; effect on whether something counts as due (`resurface--leitner-item-due-p' alone)
-(defun resurface--leitner-item-overdue-amount (item)
-  "Return how overdue ITEM is, in days.
-Never-reviewed items rank lowest (0.0) here, behind files that sat
-past their interval, they're due, but not yet neglected backlog."
-  (max 0.0 (- (resurface--leitner-item-days-until-due item))))
-
-(defun resurface--leitner-top-overdue-pairs (pairs n)
-  "Return the N most overdue of PAIRS (as from `resurface--leitner-due-pairs')."
-  (resurface--collection-top-overdue-pairs pairs #'resurface--leitner-item-overdue-amount n))
-
-(defun resurface--leitner-graduated-pairs (&optional group-name)
-  "Graduated (group-name . item-alist) pairs, optionally filtered to GROUP-NAME."
+(defun resurface--leitner-parked-pairs (&optional group-name)
+  "Parked (group . item) pairs, optionally only from GROUP-NAME."
   (resurface--collection-filter-pairs
-   (resurface--leitner-groups-ht) #'resurface--leitner-item-graduated-p group-name))
+   (resurface--leitner-groups-ht)
+   #'resurface--leitner-item-parked-p group-name))
 
 (defun resurface--leitner-group-next-due-str (active)
-  "Return a string for when the next item in ACTIVE becomes due.
-ACTIVE is any non-graduated items for a group."
-  (let ((min-days nil))
-    (dolist (item active)
-      (unless (resurface--leitner-item-due-p item)
-        (let ((d (resurface--leitner-item-days-until-due item)))
-          (when (> d 0)
-            (setq min-days (if min-days (min min-days d) d))))))
-    (cond
-     (min-days (propertize (if (< min-days 1) "<1d" (format "%dd" (floor min-days)))
-                            'face 'font-lock-keyword-face))
-     (active   (propertize "now" 'face 'warning))
-     (t        "—"))))
+  "Return when the next of the unparked ACTIVE items becomes eligible."
+  (cond
+   ((null active) "—")
+   ((seq-some #'resurface--item-eligible-p active)
+    (propertize "now" 'face 'warning))
+   (t (let ((d (apply #'min (mapcar #'resurface--item-days-until-eligible
+                                    active))))
+        (propertize (if (< d 1) "<1d" (format "%dd" (ceiling d)))
+                    'face 'font-lock-keyword-face)))))
 
 (defun resurface--leitner-path-registered-p (path &optional group-name)
-  "Return non-nil if PATH is already registered (optionally in GROUP-NAME)."
-  (let ((abs (expand-file-name path)))
+  "Non-nil if PATH is a whole-file item, optionally in GROUP-NAME."
+  (let ((key (list (expand-file-name path))))
     (seq-find
      (lambda (pair)
        (and (or (null group-name) (equal (car pair) group-name))
-            (equal (cdr (assq :path (cdr pair))) abs)))
+            (equal (resurface--item-key (cdr pair)) key)))
      (resurface--leitner-all-pairs))))
 
 
@@ -786,121 +585,180 @@ ACTIVE is any non-graduated items for a group."
   "Return VAL if it's usable as an alist (a proper list, including nil)."
   (if (listp val) val nil))
 
+(defconst resurface--index-version 6
+  "Version number of the JSON index format.")
+
+(defun resurface--bool (val)
+  "Encode VAL as a JSON boolean."
+  (if val t :json-false))
+
+(defun resurface--true-p (val)
+  "Non-nil when decoded JSON VAL is truthy (not null and not false)."
+  (and val (not (eq val :json-false))))
+
+(defun resurface--item->json (item)
+  "Convert ITEM to a JSON-encodable alist."
+  (append
+   (list (cons 'path         (resurface--get item :path))
+         (cons 'kind         (symbol-name (resurface--get item :kind)))
+         (cons 'shelf        (resurface--get item :shelf))
+         (cons 'last_seen    (resurface--get item :last-seen))
+         (cons 'snooze_until (resurface--get item :snooze-until))
+         (cons 'parked       (resurface--bool (resurface--get item :parked)))
+         (cons 'added        (resurface--get item :added)))
+   (when (resurface--heading-p item)
+     (list (cons 'heading_id   (resurface--get item :heading-id))
+           (cons 'outline_path (vconcat (resurface--get item :outline-path)))
+           (cons 'title        (resurface--get item :title))))))
+
+(defun resurface--source->json (source)
+  "Convert tracked SOURCE to a JSON-encodable alist."
+  (list (cons 'path      (resurface--get source :path))
+        (cons 'max_level (resurface--get source :max-level))
+        (cons 'auto_sync (resurface--bool (resurface--get source :auto-sync)))
+        (cons 'ignored   (vconcat (resurface--get source :ignored)))))
+
+(defun resurface--json->source (raw)
+  "Parse the tracked source RAW."
+  (list (cons :path      (cdr (assoc "path" raw)))
+        (cons :max-level (cdr (assoc "max_level" raw)))
+        (cons :auto-sync (resurface--true-p (cdr (assoc "auto_sync" raw))))
+        (cons :ignored   (append (cdr (assoc "ignored" raw)) nil))))
+
 (defun resurface--data->json-sexp ()
   "Convert `resurface--data' to a JSON-encodable sexp."
   (let (groups-list)
     (maphash
      (lambda (gname g)
-       (let* ((items (cdr (assq :items g)))
-              (encoded-items
-               (vconcat
-                (mapcar
-                 (lambda (item)
-                   (list (cons 'path          (cdr (assq :path item)))
-                         (cons 'box           (cdr (assq :box  item)))
-                         (cons 'confidence    (cdr (assq :confidence item)))
-                         (cons 'variance      (cdr (assq :variance item)))
-                         (cons 'reviews_since_transition
-                               (cdr (assq :reviews-since-transition item)))
-                         (cons 'last_reviewed (cdr (assq :last-reviewed item)))
-                         (cons 'next_review   (or (cdr (assq :next-review item)) 0))
-                         (cons 'added         (cdr (assq :added item)))
-                         (cons 'graduated     (or (cdr (assq :graduated item)) :json-false))
-                         (cons 'paused        (if (cdr (assq :paused item)) t :json-false))))
-                 items))))
-         (push (cons gname (list (cons 'name  gname)
-                                  (cons 'feynman (if (cdr (assq :feynman g)) t :json-false))
-                                  (cons 'items encoded-items)))
-               groups-list)))
+       (push (cons gname
+                   (list (cons 'name gname)
+                         (cons 'feynman
+                               (resurface--bool (resurface--get g :feynman)))
+                         (cons 'items
+                               (vconcat (mapcar #'resurface--item->json
+                                                (resurface--get g :items))))
+                         (cons 'tracked_sources
+                               (vconcat
+                                (mapcar #'resurface--source->json
+                                        (resurface--get g :tracked-sources))))))
+             groups-list))
      (resurface--leitner-groups-ht))
-    (list (cons 'version       5)
-          (cons 'box_intervals resurface-leitner-intervals)
-          (cons 'groups        groups-list))))
+    (list (cons 'version resurface--index-version)
+          (cons 'groups (sort groups-list
+                              (lambda (x y) (string< (car x) (car y))))))))
 
-(defun resurface--leitner-seed-confidence-from-history (history)
-  "Best-effort initial EMA confidence for legacy HISTORY (newest first).
-Only used once, when loading a pre-EMA (version < 5) index in
-`resurface--json-sexp->data', new saves never carry a history array."
-  (if (null history)
-      0.0
-    (let ((n (length history)) (i 0) (wsum 0.0) (rsum 0.0))
-      (dolist (r (reverse history))
-        (cl-incf i)
-        (let ((w (/ (float i) n)))
-          (cl-incf wsum w)
-          (cl-incf rsum (* w r))))
-      (/ rsum wsum))))
+(defun resurface--nearest-shelf (days)
+  "Shelf whose cadence is closest to DAYS, compared as a ratio."
+  (let (best best-dist)
+    (dolist (shelf resurface-shelves)
+      (let ((dist (abs (log (/ (float (max 1 (cdr shelf))) (max 1 days))))))
+        (when (or (null best-dist) (< dist best-dist))
+          (setq best (car shelf) best-dist dist))))
+    best))
+
+(defun resurface--json->item-v6 (raw)
+  "Parse the version 6 item RAW."
+  (list (cons :path         (cdr (assoc "path" raw)))
+        (cons :kind         (if (equal (cdr (assoc "kind" raw)) "heading")
+                                'heading 'file))
+        (cons :heading-id   (cdr (assoc "heading_id" raw)))
+        (cons :outline-path (append (cdr (assoc "outline_path" raw)) nil))
+        (cons :title        (cdr (assoc "title" raw)))
+        (cons :shelf        (or (cdr (assoc "shelf" raw))
+                                resurface-default-shelf))
+        (cons :last-seen    (or (cdr (assoc "last_seen" raw)) 0))
+        (cons :snooze-until (or (cdr (assoc "snooze_until" raw)) 0))
+        (cons :parked       (resurface--true-p (cdr (assoc "parked" raw))))
+        (cons :added        (or (cdr (assoc "added" raw)) 0))))
+
+(defun resurface--json->item-legacy (raw intervals)
+  "Migrate the pre-version-6 item RAW.
+INTERVALS is the box interval vector the old index was saved with.
+A graduated item becomes parked.  A paused (Partial) item stays
+snoozed until its old date and then counts as not yet read, because
+Partial overwrote the time of the last full review."
+  (let* ((n      (length intervals))
+         (box    (max 1 (min n (or (cdr (assoc "box" raw)) 1))))
+         (grad   (cdr (assoc "graduated" raw)))
+         (paused (resurface--true-p (cdr (assoc "paused" raw))))
+         (seen   (or (cdr (assoc "last_reviewed" raw)) 0)))
+    (list (cons :path         (cdr (assoc "path" raw)))
+          (cons :kind         'file)
+          (cons :heading-id   nil)
+          (cons :outline-path nil)
+          (cons :title        nil)
+          (cons :shelf        (resurface--nearest-shelf
+                               (aref intervals (1- box))))
+          (cons :last-seen    (if paused 0 seen))
+          (cons :snooze-until (if paused
+                                  (or (cdr (assoc "next_review" raw)) 0)
+                                0))
+          (cons :parked       (resurface--true-p grad))
+          (cons :added        (or (cdr (assoc "added" raw)) 0)))))
 
 (defun resurface--json-sexp->data (sexp)
   "Parse SEXP (from `json-read' with string keys) into internal data."
-  (let ((ht (make-hash-table :test #'equal)))
-    (dolist (group-pair (resurface--json-safe-alist (cdr (assoc "groups" sexp))))
-      (let* ((gname      (car group-pair))
-             (gdata      (cdr group-pair))
-             (raw-items  (cdr (assoc "items" gdata)))
-             (items-list (if (vectorp raw-items) (append raw-items nil) nil))
-             (items
-              (mapcar
-               (lambda (raw)
-                 (let* ((grad    (cdr (assoc "graduated" raw)))
-                        (paused  (cdr (assoc "paused" raw)))
-                        (box     (cdr (assoc "box" raw)))
-                        (lr      (or (cdr (assoc "last_reviewed" raw)) 0))
-                        (raw-nr  (assoc "next_review" raw))
-                        (nr      (cond (raw-nr (cdr raw-nr))
-                                        ((= lr 0) 0)
-                                        (t (+ lr (* 86400 (resurface--leitner-box-days
-                                                            (min box (resurface--leitner-num-boxes))))))))
-                        ;; version < 5 indices stored a rolling history array
-                        ;; instead of a confidence/variance EMA, seed one from
-                        ;; it below so old data keeps working after upgrade.
-                        (raw-conf (assoc "confidence" raw))
-                        (raw-var  (assoc "variance" raw))
-                        (raw-rst  (assoc "reviews_since_transition" raw))
-                        (legacy-h (let ((h (cdr (assoc "history" raw))))
-                                    (if (vectorp h) (append h nil) nil)))
-                        (confidence (if raw-conf (cdr raw-conf)
-                                      (resurface--leitner-seed-confidence-from-history legacy-h)))
-                        (variance   (if raw-var (cdr raw-var) (if legacy-h 0.5 0.0)))
-                        (reviews    (if raw-rst (cdr raw-rst) 0)))
-                   ;; JSON false/null both come back as nil.  Legacy "question"
-                   ;; field is ignored, prompts are read live via `resurface--leitner-extract-prompt'.
-                   (list (cons :path          (cdr (assoc "path" raw)))
-                         (cons :box           box)
-                         (cons :confidence    confidence)
-                         (cons :variance      variance)
-                         (cons :reviews-since-transition reviews)
-                         (cons :last-reviewed lr)
-                         (cons :next-review   nr)
-                         (cons :added         (cdr (assoc "added" raw)))
-                         (cons :graduated     (if (or (null grad) (eq grad :json-false)) nil grad))
-                         (cons :paused        (and paused (not (eq paused :json-false)))))))
-               items-list)))
-        (puthash gname (list (cons :name gname)
-                              (cons :feynman (let ((f (cdr (assoc "feynman" gdata))))
-                                               (and f (not (eq f :json-false)))))
-                              (cons :items items))
+  (let* ((ht (make-hash-table :test #'equal))
+         (version (or (cdr (assoc "version" sexp)) 1))
+         (saved (cdr (assoc "box_intervals" sexp)))
+         (intervals (if (and (vectorp saved) (> (length saved) 0))
+                        saved
+                      [1 3 7 14 30 60 90])))
+    (when (> version resurface--index-version)
+      (error "Index version %s is newer than this resurface.el" version))
+    (dolist (group-pair (resurface--json-safe-alist
+                         (cdr (assoc "groups" sexp))))
+      (let* ((gname (car group-pair))
+             (gdata (cdr group-pair))
+             (raw-items (append (cdr (assoc "items" gdata)) nil))
+             (items (mapcar (lambda (raw)
+                              (if (>= version 6)
+                                  (resurface--json->item-v6 raw)
+                                (resurface--json->item-legacy raw intervals)))
+                            raw-items)))
+        (puthash gname
+                 (list (cons :name gname)
+                       (cons :feynman (resurface--true-p
+                                       (cdr (assoc "feynman" gdata))))
+                       (cons :items items)
+                       (cons :tracked-sources
+                             (mapcar #'resurface--json->source
+                                     (append (cdr (assoc "tracked_sources" gdata))
+                                             nil))))
                  ht)))
-    (list (cons :groups       ht)
-          (cons :dirty        nil))))
+    (list (cons :groups ht)
+          (cons :dirty  nil))))
+
+(defun resurface--backup-legacy-index (file version)
+  "Copy FILE, an index of VERSION, aside once before it gets rewritten."
+  (when (< version resurface--index-version)
+    (let ((backup (format "%s.v%s.bak" file version)))
+      (unless (file-exists-p backup)
+        (copy-file file backup)
+        (message "Resurface: old index backed up to %s"
+                 (abbreviate-file-name backup))))))
 
 ;;;###autoload
 (defun resurface-save ()
-  "Save the Resurface index (Leitner groups) to `resurface-index-file'."
+  "Save the Resurface index to `resurface-index-file'."
   (interactive)
   (resurface--ensure-data)
   (let* ((full (expand-file-name resurface-index-file))
-         (dir  (file-name-directory full)))
+         (dir  (file-name-directory full))
+         (tmp  (concat full ".tmp")))
     (when dir (make-directory dir t))
-    (let ((json-encoding-pretty-print t))
-      (with-temp-file full
+    (let ((json-encoding-pretty-print t)
+          (coding-system-for-write 'utf-8-unix))
+      (with-temp-file tmp
         (insert (json-encode (resurface--data->json-sexp)))))
+    (rename-file tmp full t)
     (setcdr (assq :dirty resurface--data) nil)
     (message "Resurface: saved to %s" (abbreviate-file-name full))))
 
 ;;;###autoload
 (defun resurface-load ()
-  "Load the Resurface index from `resurface-index-file'."
+  "Load the Resurface index from `resurface-index-file'.
+An unreadable index signals an error and is left alone on disk."
   (interactive)
   (let ((full (expand-file-name resurface-index-file)))
     (if (not (file-exists-p full))
@@ -908,16 +766,19 @@ Only used once, when loading a pre-EMA (version < 5) index in
           (setq resurface--data (resurface--empty-data))
           (message "Resurface: no index found, starting fresh."))
       (condition-case err
-          (let ((json-object-type 'alist)
-                (json-array-type  'vector)
-                (json-key-type    'string))
-            (setq resurface--data
-                  (resurface--json-sexp->data (json-read-file full)))
-            (message "Resurface: loaded %d Leitner group(s)."
+          (let* ((json-object-type 'alist)
+                 (json-array-type  'vector)
+                 (json-key-type    'string)
+                 (sexp (json-read-file full))
+                 (data (resurface--json-sexp->data sexp)))
+            (resurface--backup-legacy-index
+             full (or (cdr (assoc "version" sexp)) 1))
+            (setq resurface--data data)
+            (message "Resurface: loaded %d group(s)."
                      (hash-table-count (resurface--leitner-groups-ht))))
         (error
-         (message "Resurface: failed to load: %s" (error-message-string err))
-         (setq resurface--data (resurface--empty-data)))))))
+         (user-error "Resurface: cannot load %s: %s"
+                     full (error-message-string err)))))))
 
 (add-hook 'kill-emacs-hook
           (lambda ()
@@ -926,14 +787,11 @@ Only used once, when loading a pre-EMA (version < 5) index in
 
 
 ;; ===========================================================================
-;;  Generic Retirement/Graduation Browser
+;;  Generic Retirement Browser
 ;;
-;; Leitner's graduated-file browser is built on generic tabulated-list
-;; list every item that has finished review, let the person send
-;; any one of them back into rotation, refresh the owning dashboard when
-;; they do.  Domain-specific behaviour (like Leitner being able to open
-;; the underlying file) stays a per-domain option rather than being
-;; forced to match, so other modes can reuse this macro too.
+;; The parked-item browser is built on this: list every item that is out
+;; of rotation, let the person send any one of them back, and refresh the
+;; owning dashboard when they do.
 
 (cl-defmacro resurface--define-retirement-browser
     (&key mode mode-map mode-lighter filter-var
@@ -955,7 +813,7 @@ Only used once, when loading a pre-EMA (version < 5) index in
          (vector (list ,collection-label 16 t)
                  (list ,item-label       36 t)
                  (list ,state-label      12 t)
-                 '("Age" 6 t)))
+                 '("Ago" 6 t)))
 
        (defun ,entries-fn (&optional collection-name)
          "Build tabulated-list entries, optionally filtered to COLLECTION-NAME."
@@ -968,14 +826,14 @@ Only used once, when loading a pre-EMA (version < 5) index in
                     (vector (funcall ,collection-name-fn cid)
                             (funcall ,item-display-fn item)
                             (resurface--format-ts ts)
-                            (resurface--age-str ts)))))
+                            (if (> ts 0) (resurface--age-str ts) "—")))))
           (funcall ,pairs-fn collection-name)))
 
        (defun ,header-fn (collection-name)
          "Build the header-line string, optionally filtered to COLLECTION-NAME."
          (let ((n (length (funcall ,pairs-fn collection-name))))
            (propertize
-            (format "  %d %s %s%s%s   |   %sr bring back   g refresh   q close"
+            (format "  %d %s %s%s%s   |   %sr unpark   g refresh   q close"
                     n ,state-verb ,noun (if (= n 1) "" "s")
                     (if collection-name (format "  (%s: %s)" ,collection-key collection-name) "")
                     ,open-hint)
@@ -1049,15 +907,14 @@ With a prefix argument, limit the browser to one %s instead of every one."
        (defun ,help-command ()
          ,(format "Echo `%s' keybindings." mode)
          (interactive)
-         (message ,(format "%s: %sr bring back   g refresh   q close" help-prefix open-hint))))))
+         (message ,(format "%s: %sr unpark   g refresh   q close"
+                          help-prefix open-hint))))))
 
 
 ;; ===========================================================================
-;;  Generic List-Mode Scaffolding
-;;
 ;; Every dashboard and detail-view browser needs a keymap, a mode, and a
 ;; help command whose text lists that keymap's bindings.Entries and header
-;; content stay out of its scope, dashboards vs. detail views compute those too differently.
+;; content stay out of its scope, dashboards vs. detail views compute those too differently
 
 (cl-defmacro resurface--define-list-mode
     (&key mode mode-map mode-lighter keys column-format-fn
@@ -1110,48 +967,503 @@ With a prefix argument, limit the browser to one %s instead of every one."
 
 
 ;; ===========================================================================
-;;  Healthcheck
-;;
-;; for each missing file: [r]emap prompts for its new location (keeps all
-;; SR history), [p]rune removes the entry, [s]kip leaves it stale for now
-;; nothing is written until the interactive pass is complete
+;; A heading item is identified by (PATH . HEADING-ID).  The id is the
+;; heading's CUSTOM_ID or ID property if it has one, else a hash of its
+;; outline path and title.  Nothing is ever written to the Org file to
+;; make an id.  Scanned headings are plists:
+;;   :pos :level :title :outline-path :id :ids :prompt
+
+(defun resurface--normalize (string)
+  "Fold case and whitespace in STRING for comparison."
+  (downcase (string-trim (replace-regexp-in-string "[ \t]+" " " string))))
+
+(defun resurface--clean-title ()
+  "Title of the Org heading at point without keywords, tags or cookies."
+  (let ((title (substring-no-properties (or (org-get-heading t t t t) ""))))
+    (string-trim
+     (replace-regexp-in-string
+      "[ \t]*\\[[0-9]*\\(?:%\\|/[0-9]*\\)\\]" ""
+      (org-link-display-format title)))))
+
+(defun resurface--heading-prompt ()
+  "Review prompt of the entry at point, from a property or keyword line."
+  (or (org-entry-get (point) "LEITNER_PROMPT")
+      (save-excursion
+        (let ((end (save-excursion (outline-next-heading) (point))))
+          (when (re-search-forward
+                 "^[ \t]*#\\+LEITNER_PROMPT:[ \t]*\\(.*\\)$" end t)
+            (match-string-no-properties 1))))))
+
+(defun resurface--scan-buffer ()
+  "List the headings of the current Org buffer.
+The Feynman attempts section is left out."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (let ((counts (make-hash-table :test #'equal))
+            stack skip-level result)
+        (while (re-search-forward "^\\(\\*+\\) " nil t)
+          (let ((level (length (match-string 1))))
+            (beginning-of-line)
+            (when (and skip-level (<= level skip-level))
+              (setq skip-level nil))
+            (while (and stack (>= (caar stack) level))
+              (pop stack))
+            (let ((title (resurface--clean-title))
+                  (outline (reverse (mapcar #'cdr stack))))
+              (when (and (not skip-level)
+                         (equal title resurface-leitner-feynman-heading))
+                (setq skip-level level))
+              (unless skip-level
+                (let* ((joined (mapconcat #'resurface--normalize
+                                          (append outline (list title)) "\n"))
+                       (n (puthash joined (1+ (gethash joined counts 0))
+                                   counts))
+                       (hash (concat
+                              "hash:"
+                              (substring (secure-hash
+                                          'sha1 (encode-coding-string
+                                                 joined 'utf-8))
+                                         0 16)
+                              (if (> n 1) (format "#%d" n) "")))
+                       (custom (org-entry-get (point) "CUSTOM_ID"))
+                       (id (org-entry-get (point) "ID"))
+                       (ids (delq nil (list (and custom (concat "custom:" custom))
+                                            (and id (concat "id:" id))
+                                            hash))))
+                  (push (list :pos (point) :level level :title title
+                              :outline-path outline :id (car ids) :ids ids
+                              :prompt (resurface--heading-prompt))
+                        result)))
+              (push (cons level title) stack)))
+          (end-of-line))
+        (nreverse result)))))
+
+(defun resurface--scan-file (path)
+  "Scan the headings of PATH, preferring a buffer already visiting it."
+  (require 'org)
+  (let ((buf (find-buffer-visiting path)))
+    (if (and buf (with-current-buffer buf (derived-mode-p 'org-mode)))
+        (with-current-buffer buf (resurface--scan-buffer))
+      (with-temp-buffer
+        (insert-file-contents path)
+        (delay-mode-hooks (org-mode))
+        (resurface--scan-buffer)))))
+
+(defun resurface--same-place-p (item heading)
+  "Non-nil when ITEM's outline path and title equal those of HEADING."
+  (equal (mapcar #'resurface--normalize
+                 (append (resurface--get item :outline-path)
+                         (list (resurface--get item :title))))
+         (mapcar #'resurface--normalize
+                 (append (plist-get heading :outline-path)
+                         (list (plist-get heading :title))))))
+
+(defun resurface--match-headings (items headings)
+  "Return an alist of (ITEM . HEADING) for the certain matches.
+Every item gets a chance to match by id before any matches by outline
+path, and no heading is claimed twice."
+  (let ((claimed (make-hash-table :test #'eq))
+        matches)
+    (dolist (test (list (lambda (item h)
+                          (member (resurface--get item :heading-id)
+                                  (plist-get h :ids)))
+                        #'resurface--same-place-p))
+      (dolist (item items)
+        (unless (assq item matches)
+          (let ((h (seq-find (lambda (h)
+                               (and (not (gethash h claimed))
+                                    (funcall test item h)))
+                             headings)))
+            (when h
+              (puthash h t claimed)
+              (push (cons item h) matches))))))
+    matches))
+
+(defun resurface--digits (string)
+  "The runs of digits in STRING."
+  (split-string string "[^0-9]+" t))
+
+(defun resurface--heading-score (item heading)
+  "How plausibly HEADING is a renamed or moved ITEM, or nil if not.
+Either the title is unchanged, or the parent is unchanged and the title
+is similar with the same numbers in it."
+  (let* ((a (resurface--normalize (resurface--get item :title)))
+         (b (resurface--normalize (plist-get heading :title)))
+         (title-sim (- 1.0 (/ (float (string-distance a b))
+                              (max 1 (length a) (length b)))))
+         (same-parent
+          (equal (mapcar #'resurface--normalize
+                         (resurface--get item :outline-path))
+                 (mapcar #'resurface--normalize
+                         (plist-get heading :outline-path)))))
+    (when (or (equal a b)
+              (and same-parent (>= title-sim 0.6)
+                   (equal (resurface--digits a) (resurface--digits b))))
+      (+ (* 0.7 title-sim) (if same-parent 0.3 0.0)))))
+
+(defun resurface--best-heading (item headings)
+  "The most plausible of HEADINGS for ITEM, or nil."
+  (let (best best-score)
+    (dolist (h headings)
+      (let ((score (resurface--heading-score item h)))
+        (when (and score (or (null best) (> score best-score)))
+          (setq best h best-score score))))
+    best))
+
+(defun resurface--heading-items (gname path)
+  "Heading items of group GNAME that live in PATH."
+  (seq-filter (lambda (it)
+                (and (resurface--heading-p it)
+                     (equal (resurface--get it :path) path)))
+              (resurface--leitner-group-items gname)))
+
+(defun resurface--locate-heading (gname item)
+  "Find the heading of ITEM in group GNAME, or nil.
+Without a certain match, accept only a single unclaimed heading with
+the same title.  Looser guesses are left to `resurface-healthcheck'."
+  (let* ((path (resurface--get item :path))
+         (headings (resurface--scan-file path))
+         (items (cons item (seq-remove
+                            (lambda (it)
+                              (equal (resurface--item-key it)
+                                     (resurface--item-key item)))
+                            (resurface--heading-items gname path))))
+         (matches (resurface--match-headings items headings)))
+    (or (cdr (assq item matches))
+        (let ((same (seq-filter
+                     (lambda (h)
+                       (and (not (rassq h matches))
+                            (equal (resurface--normalize (plist-get h :title))
+                                   (resurface--normalize
+                                    (resurface--get item :title)))))
+                     headings)))
+          (and (= (length same) 1) (car same))))))
+
+(defun resurface--reveal-heading (heading)
+  "Move to HEADING in the current Org buffer and unfold its subtree."
+  (widen)
+  (goto-char (plist-get heading :pos))
+  (when (derived-mode-p 'org-mode)
+    (if (fboundp 'org-fold-show-context)
+        (org-fold-show-context)
+      (with-no-warnings (org-show-context)))
+    (if (fboundp 'org-fold-show-subtree)
+        (org-fold-show-subtree)
+      (with-no-warnings (org-show-subtree)))))
+
+
+;; ---------------------------------------------------------------------
+;;  Registering headings
+
+(defun resurface--make-heading-item (path heading)
+  "Return a never-seen item for HEADING in PATH."
+  (resurface--build-item
+   (resurface--leitner-make-item path)
+   :kind 'heading
+   :heading-id (plist-get heading :id)
+   :outline-path (plist-get heading :outline-path)
+   :title (plist-get heading :title)))
+
+(defun resurface--group-source (gname path)
+  "The tracked source of group GNAME for PATH, or nil."
+  (seq-find (lambda (s) (equal (resurface--get s :path) path))
+            (resurface--get (resurface--leitner-get-group gname)
+                            :tracked-sources)))
+
+(defun resurface--put-source (gname path source)
+  "Make SOURCE the tracked source for PATH in GNAME; nil removes it."
+  (let* ((group (resurface--leitner-get-or-create-group gname))
+         (others (seq-remove
+                  (lambda (s) (equal (resurface--get s :path) path))
+                  (resurface--get group :tracked-sources))))
+    (resurface--group-put group :tracked-sources
+                          (if source (cons source others) others))))
+
+(defun resurface--ignore-heading (gname path ids)
+  "Stop healthcheck in GNAME from offering headings IDS of PATH."
+  (let ((source (resurface--group-source gname path)))
+    (when source
+      (resurface--put-source
+       gname path
+       (resurface--build-item
+        source :ignored
+        (seq-uniq (append ids (resurface--get source :ignored))))))))
+
+(defun resurface--unregistered (gname path headings)
+  "Those of HEADINGS in PATH that no item of GNAME matches."
+  (let ((matches (resurface--match-headings
+                  (resurface--heading-items gname path) headings)))
+    (seq-remove (lambda (h) (rassq h matches)) headings)))
+
+(defun resurface--add-headings (gname path headings)
+  "Add the unregistered ones of HEADINGS in PATH to GNAME; return how many.
+Adding a heading by hand also lifts any earlier ignore on it."
+  (resurface--leitner-get-or-create-group gname)
+  (let* ((all (resurface--scan-file path))
+         (ids (mapcar (lambda (h) (plist-get h :id)) headings))
+         (new (seq-filter (lambda (h) (member (plist-get h :id) ids))
+                          (resurface--unregistered gname path all)))
+         (source (resurface--group-source gname path)))
+    (dolist (h new)
+      (resurface--leitner-prepend-item
+       gname (resurface--make-heading-item path h)))
+    (when source
+      (resurface--put-source
+       gname path
+       (resurface--build-item
+        source :ignored
+        (seq-remove (lambda (id) (member id ids))
+                    (resurface--get source :ignored)))))
+    (length new)))
+
+(defun resurface--read-org-file ()
+  "The current Org buffer's file, or one read from the minibuffer."
+  (expand-file-name
+   (if (and (derived-mode-p 'org-mode) (buffer-file-name))
+       (buffer-file-name)
+     (read-file-name "Org file: " nil nil t))))
+
+(defun resurface--heading-label (heading)
+  "Completion label for HEADING, its full outline path."
+  (string-join (append (plist-get heading :outline-path)
+                       (list (plist-get heading :title)))
+               " / "))
+
+(defun resurface--read-headings (headings)
+  "Let the person pick any number of HEADINGS."
+  (require 'crm)
+  (let (table)
+    (dolist (h headings)
+      (let* ((base (resurface--heading-label h))
+             (label base)
+             (n 1))
+        (while (assoc label table)
+          (setq label (format "%s <%d>" base (cl-incf n))))
+        (push (cons label h) table)))
+    (setq table (nreverse table))
+    (let ((crm-separator "[ \t]*;;[ \t]*"))
+      (delq nil
+            (mapcar (lambda (label) (cdr (assoc label table)))
+                    (completing-read-multiple
+                     "Headings (separate with ;;): " table nil t))))))
+
+(defun resurface--report-added (count gname)
+  "Save, refresh and report COUNT headings added to GNAME."
+  (resurface--persist)
+  (resurface--leitner-maybe-refresh-dashboard)
+  (resurface--refresh-buffer-if-live
+   (format "*Resurface: Leitner: %s*" gname))
+  (message "Resurface: added %d heading%s to '%s'."
+           count (if (= count 1) "" "s") gname))
+
 ;;;###autoload
-(defun resurface-leitner-healthcheck ()
-  "Check all files, interactively remap moved/renamed ones, prune gone ones."
+(defun resurface-add-org-headings (&optional group)
+  "Register headings of an Org file as separate items in GROUP.
+\"All up to a level\" also tracks the file, so that
+`resurface-healthcheck' finds headings written later.  \"Pick\" adds
+only what you choose and tracks nothing."
   (interactive)
   (resurface--ensure-data)
+  (let* ((path (resurface--read-org-file))
+         (headings (or (resurface--scan-file path)
+                       (user-error "Resurface: no headings in %s" path)))
+         (gname (or group (resurface--leitner-read-group-name)))
+         (all (equal (completing-read "Add: " '("all up to a level" "pick")
+                                      nil t nil nil "all up to a level")
+                     "all up to a level")))
+    (if (not all)
+        (resurface--report-added
+         (resurface--add-headings gname path
+                                  (resurface--read-headings headings))
+         gname)
+      (let* ((n (read-number "Up to level (0 = every level): " 1))
+             (max (and (> n 0) n))
+             (count (resurface--add-headings
+                     gname path
+                     (seq-filter (lambda (h)
+                                   (or (null max)
+                                       (<= (plist-get h :level) max)))
+                                 headings))))
+        (resurface--put-source
+         gname path (list (cons :path path) (cons :max-level max)
+                          (cons :auto-sync t) (cons :ignored nil)))
+        (resurface--report-added count gname)))))
+
+;;;###autoload
+(defun resurface-add-heading-at-point (&optional group)
+  "Register the Org heading at point as an item in GROUP."
+  (interactive)
+  (resurface--ensure-data)
+  (unless (and (derived-mode-p 'org-mode) (buffer-file-name))
+    (user-error "Resurface: not in an Org file"))
+  (let* ((path (expand-file-name (buffer-file-name)))
+         (pos (save-excursion
+                (unless (ignore-errors (org-back-to-heading t) t)
+                  (user-error "Resurface: no heading at point"))
+                (point)))
+         (heading (or (seq-find (lambda (h) (= (plist-get h :pos) pos))
+                                (resurface--scan-buffer))
+                      (user-error "Resurface: this heading is not reviewable")))
+         (gname (or group (resurface--leitner-read-group-name))))
+    (resurface--report-added
+     (resurface--add-headings gname path (list heading)) gname)))
+
+
+;; ===========================================================================
+;;  Healthcheck
+;;
+;; Three passes: missing files, then moved or deleted headings, then new
+;; headings in tracked files.  Whatever was decided is saved, even if
+;; you quit part way through
+
+(defun resurface--health-files (tally)
+  "Ask about each missing file, counting decisions into hash TALLY."
   (let (missing)
-    (maphash (lambda (gname _g)
-               (dolist (item (resurface--leitner-group-items gname))
-                 (unless (file-exists-p (cdr (assq :path item)))
-                   (push (cons gname item) missing))))
-             (resurface--leitner-groups-ht))
-    (if (null missing)
-        (message "Leitner: All tracked files are intact.")
-      (let ((remapped 0) (pruned 0) (skipped 0))
-        (dolist (pair missing)
-          (let* ((gname    (car pair))
-                 (item     (cdr pair))
-                 (old-path (cdr (assq :path item)))
-                 (choice   (read-char-choice
-                            (format "Missing: %s\n  [r]emap  [p]rune  [s]kip? " old-path)
-                            '(?r ?p ?s))))
-            (pcase choice
-              (?r (setcdr (assq :path item)
-                          (expand-file-name
-                           (read-file-name
-                            (format "New path for %s: " (file-name-nondirectory old-path))
-                            (file-name-directory old-path))))
-                  (cl-incf remapped))
-              (?p (resurface--leitner-set-group-items
-                   gname (seq-remove (lambda (it) (equal it item))
-                                      (resurface--leitner-group-items gname)))
-                  (cl-incf pruned))
-              (?s (cl-incf skipped)))))
-        (when (> (+ remapped pruned) 0)
-          (resurface--persist))
-        (message "Leitner healthcheck: %d remapped, %d pruned, %d skipped."
-                 remapped pruned skipped)))))
+    (dolist (gname (resurface--leitner-group-names))
+      (dolist (entry (append (resurface--leitner-group-items gname)
+                             (resurface--get (resurface--leitner-get-group gname)
+                                             :tracked-sources)))
+        (let ((path (resurface--get entry :path)))
+          (unless (or (file-exists-p path) (member path missing))
+            (push path missing)))))
+    (dolist (old (nreverse missing))
+      (pcase (read-char-choice
+              (format "Missing: %s\n  [r]emap  [p]rune  [s]kip? " old)
+              '(?r ?p ?s))
+        (?r (let ((new (expand-file-name
+                        (read-file-name
+                         (format "New path for %s: "
+                                 (file-name-nondirectory old))
+                         (file-name-directory old) nil t))))
+              (dolist (gname (resurface--leitner-group-names))
+                (dolist (entry (append
+                                (resurface--leitner-group-items gname)
+                                (resurface--get
+                                 (resurface--leitner-get-group gname)
+                                 :tracked-sources)))
+                  (when (equal (resurface--get entry :path) old)
+                    (setcdr (assq :path entry) new))))
+              (cl-incf (gethash 'remapped tally 0))))
+        (?p (dolist (gname (resurface--leitner-group-names))
+              (resurface--remove-path gname old))
+            (cl-incf (gethash 'pruned tally 0)))
+        (?s (cl-incf (gethash 'skipped tally 0)))))))
+
+(defun resurface--adopt-heading (item heading)
+  "Point ITEM at HEADING, keeping its history.  Non-nil if it changed."
+  (let (changed)
+    (dolist (pair (list (cons :heading-id (plist-get heading :id))
+                        (cons :outline-path (plist-get heading :outline-path))
+                        (cons :title (plist-get heading :title))))
+      (unless (equal (resurface--get item (car pair)) (cdr pair))
+        (setcdr (assq (car pair) item) (cdr pair))
+        (setq changed t)))
+    changed))
+
+(defun resurface--health-headings (gname path headings tally)
+  "Reconcile GNAME's heading items in PATH with HEADINGS, using TALLY.
+Return the headings held back for items the person skipped."
+  (let* ((items (resurface--heading-items gname path))
+         (matches (resurface--match-headings items headings))
+         (free (seq-remove (lambda (h) (rassq h matches)) headings))
+         held)
+    (dolist (match matches)
+      (when (resurface--adopt-heading (car match) (cdr match))
+        (cl-incf (gethash 'refreshed tally 0))))
+    (dolist (item (seq-remove (lambda (it) (assq it matches)) items))
+      (let* ((guess (resurface--best-heading item free))
+             (choice
+              (read-char-choice
+               (format "Heading not found: %s\n%s  %s[m]anual  [p]rune  [s]kip? "
+                       (resurface--heading-label
+                        (list :outline-path (resurface--get item :outline-path)
+                              :title (resurface--get item :title)))
+                       (if guess
+                           (format "  Now: %s ?\n" (resurface--heading-label guess))
+                         "")
+                       (if guess "[r]emap  " ""))
+               (if guess '(?r ?m ?p ?s) '(?m ?p ?s)))))
+        (when (eq choice ?m)
+          (setq guess (car (resurface--read-headings free)))
+          (setq choice (if guess ?r ?s)))
+        (pcase choice
+          (?r (resurface--adopt-heading item guess)
+              (setq free (delq guess free))
+              (cl-incf (gethash 'remapped tally 0)))
+          (?p (resurface--remove-item gname (resurface--item-key item))
+              (cl-incf (gethash 'pruned tally 0)))
+          (?s (when guess (push guess held))
+              (cl-incf (gethash 'skipped tally 0))))))
+    held))
+
+(defun resurface--health-new (gname path headings held tally)
+  "Offer GNAME the new HEADINGS of tracked PATH, except HELD, using TALLY."
+  (let ((source (resurface--group-source gname path)))
+    (when (and source (resurface--get source :auto-sync))
+      (let* ((max (resurface--get source :max-level))
+             (ignored (resurface--get source :ignored))
+             (new (seq-filter
+                   (lambda (h)
+                     (and (or (null max) (<= (plist-get h :level) max))
+                          (not (memq h held))
+                          (not (seq-intersection (plist-get h :ids) ignored))))
+                   (resurface--unregistered gname path headings))))
+        (when new
+          (pcase (if resurface-healthcheck-auto-add ?a
+                   (read-char-choice
+                    (format "%d new heading(s) in %s for '%s':\n  %s%s\n[a]dd  [i]gnore for good  [s]kip? "
+                            (length new) (file-name-nondirectory path) gname
+                            (mapconcat #'resurface--heading-label
+                                       (seq-take new 8) "\n  ")
+                            (if (> (length new) 8) "\n  ..." ""))
+                    '(?a ?i ?s)))
+            (?a (cl-incf (gethash 'added tally 0)
+                         (resurface--add-headings gname path new)))
+            (?i (resurface--ignore-heading
+                 gname path (mapcar (lambda (h) (plist-get h :id)) new))
+                (cl-incf (gethash 'ignored tally 0)))))))))
+
+;;;###autoload
+(defun resurface-healthcheck ()
+  "Reconcile the index with the files on disk.
+Remap or prune missing files and moved or deleted headings, and pick up
+new headings in tracked files."
+  (interactive)
+  (resurface--ensure-data)
+  (let ((tally (make-hash-table)))
+    (unwind-protect
+        (progn
+          (resurface--health-files tally)
+          (dolist (gname (resurface--leitner-group-names))
+            (let ((paths
+                   (seq-uniq
+                    (mapcar (lambda (e) (resurface--get e :path))
+                            (append
+                             (seq-filter #'resurface--heading-p
+                                         (resurface--leitner-group-items gname))
+                             (resurface--get
+                              (resurface--leitner-get-group gname)
+                              :tracked-sources))))))
+              (dolist (path paths)
+                (when (file-exists-p path)
+                  (let* ((headings (resurface--scan-file path))
+                         (held (resurface--health-headings
+                                gname path headings tally)))
+                    (resurface--health-new
+                     gname path headings held tally)))))))
+      (when (> (hash-table-count tally) 0)
+        (resurface--persist)
+        (resurface--leitner-maybe-refresh-dashboard)))
+    (message (concat "Resurface healthcheck: %d added, %d remapped, "
+                     "%d refreshed, %d pruned, %d skipped.")
+             (gethash 'added tally 0) (gethash 'remapped tally 0)
+             (gethash 'refreshed tally 0) (gethash 'pruned tally 0)
+             (gethash 'skipped tally 0))))
+
+(define-obsolete-function-alias 'resurface-leitner-healthcheck
+  #'resurface-healthcheck "0.4.0")
 
 
 ;; ===========================================================================
@@ -1169,7 +1481,7 @@ With a prefix argument, limit the browser to one %s instead of every one."
 ;; from the file's own buffer afterwards, or add the keyword by hand.
 ;;;###autoload
 (defun resurface-leitner-add-file (&optional file group)
-  "Add FILE to GROUP for spaced repetition.
+  "Add FILE to GROUP for spaced rereading.
 Called interactively from a `dired' buffer, bulk-adds all marked files to
 a single group; folders and already-registered files are skipped."
   (interactive)
@@ -1213,8 +1525,8 @@ a single group; folders and already-registered files are skipped."
           (resurface--leitner-insert-prompt-keyword target prompt))
         (resurface--leitner-prepend-item grp (resurface--leitner-make-item target))
         (resurface--persist)
-        (message "Leitner: added '%s' to group '%s' (Box 1)%s."
-                 (file-name-nondirectory target) grp
+        (message "Leitner: added '%s' to group '%s' (%s)%s."
+                 (file-name-nondirectory target) grp resurface-default-shelf
                  (if prompt " with #+LEITNER_PROMPT" ""))
         (resurface--leitner-maybe-refresh-dashboard)))))
 
@@ -1225,12 +1537,8 @@ a single group; folders and already-registered files are skipped."
   (resurface--ensure-data)
   (let ((abs (expand-file-name
               (or file (buffer-file-name) (read-file-name "File to remove: ")))))
-    (maphash (lambda (gname _g)
-               (resurface--leitner-set-group-items
-                gname
-                (seq-remove (lambda (it) (equal (cdr (assq :path it)) abs))
-                            (resurface--leitner-group-items gname))))
-             (resurface--leitner-groups-ht))
+    (dolist (gname (resurface--leitner-group-names))
+      (resurface--remove-path gname abs))
     (resurface--persist)
     (message "Leitner: removed '%s'." (file-name-nondirectory abs))
     (resurface--leitner-maybe-refresh-dashboard)))
@@ -1251,46 +1559,40 @@ a single group; folders and already-registered files are skipped."
 ;; ===========================================================================
 ;;  Review Session
 ;;
-;; review order: the due list is shuffled by `resurface--shuffle', then stable
-;; sorted by box number, groups items by box while randomising within it
+;; review order: stalest first, see `resurface--rank-pairs'
 ;;;###autoload
 (defun resurface-leitner-start-session (&optional group-name)
-  "Start a Leitner review session for all currently due files.
-With an optional prefix argument, prompt to limit review to one GROUP-NAME."
+  "Start a rereading session with the stalest eligible items.
+With a prefix argument, prompt to limit the session to GROUP-NAME."
   (interactive
    (list (when current-prefix-arg
            (completing-read "Limit session to group: "
                             (resurface--leitner-group-names) nil t))))
   (resurface--ensure-data)
   (when (and resurface--leitner-session
-             (not (yes-or-no-p "A session is already running.  Start a new one? ")))
+             (not (yes-or-no-p
+                   "A session is already running.  Start a new one? ")))
     (user-error "Session aborted"))
-  (let* ((due       (resurface--leitner-due-pairs group-name))
-         (due-count (length due))
-         (gsuffix   (if group-name (format " in '%s'" group-name) ""))
-         (capped    (and (integerp resurface-leitner-session-max-items)
-                          (> resurface-leitner-session-max-items 0)
-                          (> due-count resurface-leitner-session-max-items)))
-         (due       (if capped
-                        (resurface--leitner-top-overdue-pairs due resurface-leitner-session-max-items)
-                      due)))
-    (if (null due)
-        (message "Resurface: nothing due%s, great work!" gsuffix)
-      (let ((queue (sort (resurface--shuffle due)
-                          (lambda (a b)
-                            (< (cdr (assq :box (cdr a))) (cdr (assq :box (cdr b))))))))
-        (setq resurface--leitner-session
-              (list (cons :queue        queue)
-                    (cons :reviewed     0)
-                    (cons :total        (length queue))
-                    (cons :group-filter group-name)
-                    (cons :capped       capped)))
-        (if capped
-            (message "Rusurface: %d due%s: queuing today's top %d most overdue.  Session starting..."
-                     due-count gsuffix (length queue))
-          (message "Resurface: %d file%s due%s.  Session starting..."
-                   (length queue) (if (= (length queue) 1) "" "s") gsuffix))
-        (resurface--leitner-session-advance)))))
+  (resurface--leitner-end-review-modes)
+  (resurface--leitner-feynman-cleanup)
+  (let* ((ranked (resurface--rank-pairs
+                  (resurface--leitner-due-pairs group-name)))
+         (max resurface-leitner-session-max-items)
+         (capped (and (integerp max) (> max 0) (> (length ranked) max)))
+         (queue (if capped (seq-take ranked max) ranked))
+         (gsuffix (if group-name (format " in '%s'" group-name) "")))
+    (if (null queue)
+        (message "Resurface: nothing to reread%s right now." gsuffix)
+      (setq resurface--leitner-session
+            (list (cons :queue        queue)
+                  (cons :reviewed     0)
+                  (cons :total        (length queue))
+                  (cons :group-filter group-name)
+                  (cons :capped       capped)
+                  (cons :missing      0)))
+      (message "Resurface: %d item%s%s.  Session starting..."
+               (length queue) (if (= (length queue) 1) "" "s") gsuffix)
+      (resurface--leitner-session-advance))))
 
 (defun resurface--leitner-session-advance ()
   "Show the front card for the next queue item, or finish the session."
@@ -1298,59 +1600,83 @@ With an optional prefix argument, prompt to limit review to one GROUP-NAME."
     (if (null queue)
         (resurface--leitner-session-finish)
       (let* ((pair (car queue))
-             (path (cdr (assq :path (cdr pair)))))
-        (if (not (file-exists-p path))
-            (progn
-              (message "Leitner: file missing, skipping, %s"
-                       (file-name-nondirectory path))
-              (setcdr (assq :queue resurface--leitner-session) (cdr queue))
-              (resurface--leitner-session-advance))
-          (resurface--leitner-show-front-card pair))))))
+             (item (cdr pair)))
+        (if (and (file-exists-p (resurface--get item :path))
+                 (or (not (resurface--heading-p item))
+                     (resurface--locate-heading (car pair) item)))
+            (resurface--leitner-show-front-card pair)
+          (setcdr (assq :queue resurface--leitner-session) (cdr queue))
+          (cl-decf (cdr (assq :total resurface--leitner-session)))
+          (cl-incf (cdr (assq :missing resurface--leitner-session)))
+          (resurface--leitner-session-advance))))))
 
-(defun resurface--leitner-session-record (outcome)
-  "Record OUTCOME (familiar/unfamiliar/partial/skip/revised) and advance."
-  (unless resurface--leitner-session
-    (user-error "Leitner: no active session"))
-  (let* ((queue    (cdr (assq :queue resurface--leitner-session)))
-         (pair     (car queue))
-         (gname    (car pair))
-         (item     (cdr pair))
-         (path     (cdr (assq :path item)))
-         (new-item (resurface--leitner-item-rate item outcome)))
-    (resurface--leitner-replace-item gname path new-item)
+(defun resurface--leitner-end-review-modes ()
+  "Turn off review mode in every buffer that still has it."
+  (dolist (buf (buffer-list))
+    (when (buffer-local-value 'resurface-leitner-review-minor-mode buf)
+      (with-current-buffer buf
+        (resurface-leitner-review-minor-mode -1)))))
+
+(defun resurface--leitner-apply-to-head (outcome)
+  "Apply OUTCOME to the item at the head of the queue and drop it.
+The item is looked up afresh, so changes made in the dashboard during
+the session are kept.  Return the new item, or nil if it was removed."
+  (let* ((queue (cdr (assq :queue resurface--leitner-session)))
+         (pair  (car queue))
+         (gname (car pair))
+         (key   (resurface--item-key (cdr pair)))
+         (item  (resurface--leitner-find-item gname key))
+         (new   (and item (resurface--leitner-item-rate item outcome))))
+    (when new
+      (resurface--leitner-replace-item gname key new)
+      (resurface--mark-dirty))
     (cl-incf (cdr (assq :reviewed resurface--leitner-session)))
     (setcdr (assq :queue resurface--leitner-session) (cdr queue))
+    new))
+
+(defun resurface--leitner-session-record (outcome)
+  "Record OUTCOME for the current item and advance."
+  (unless resurface--leitner-session
+    (user-error "Leitner: no active session"))
+  (let ((new (resurface--leitner-apply-to-head outcome)))
     (resurface--leitner-feynman-cleanup)
-    (when resurface-leitner-review-minor-mode
-      (resurface-leitner-review-minor-mode -1))
+    (resurface--leitner-end-review-modes)
     (message "Leitner: %s  (%d / %d done)"
-             (resurface--leitner-outcome-label outcome item new-item)
+             (if new (resurface--leitner-outcome-label outcome new)
+               "item was removed")
              (cdr (assq :reviewed resurface--leitner-session))
              (cdr (assq :total    resurface--leitner-session)))
     (resurface--leitner-session-advance)))
 
 (defun resurface--leitner-session-finish ()
-  "Clean up and save after all items have been reviewed.
-When the session was trimmed by `resurface-leitner-session-max-items', reports
-how many files are still due so the remaining backlog stays visible."
-  (let* ((n            (cdr (assq :reviewed resurface--leitner-session)))
-         (capped       (cdr (assq :capped       resurface--leitner-session)))
-         (group-filter (cdr (assq :group-filter resurface--leitner-session)))
-         (remaining    (and capped (length (resurface--leitner-due-pairs group-filter)))))
+  "Save and report once every queued item has been handled."
+  (let* ((n      (cdr (assq :reviewed resurface--leitner-session)))
+         (capped (cdr (assq :capped resurface--leitner-session)))
+         (filter (cdr (assq :group-filter resurface--leitner-session)))
+         (missing (cdr (assq :missing resurface--leitner-session)))
+         (more   (and capped (length (resurface--leitner-due-pairs filter)))))
     (setq resurface--leitner-session nil)
     (resurface-save)
     (resurface-leitner)
     (run-hooks 'resurface-leitner-after-session-hook)
-    (if (and capped (> remaining 0))
-        (message "Leitner: session complete, %d file%s reviewed.  %d more due file%s waiting, run `resurface-leitner-start-session' again when you're ready. Index saved."
-                 n (if (= n 1) "" "s")
-                 remaining (if (= remaining 1) "" "s"))
-      (message "Leitner: session complete, %d file%s reviewed. Index saved."
-                n (if (= n 1) "" "s")))))
+    (message "Leitner: session complete, %d item%s.%s%s Index saved."
+             n (if (= n 1) "" "s")
+             (if (> missing 0)
+                 (format "  %d not found, run `resurface-healthcheck'." missing)
+               "")
+             (if (and more (> more 0))
+                 (format "  %d more available whenever you like." more)
+               ""))))
 
 
 ;; ===========================================================================
 ;;  Front Card: a pause before revealing
+
+(defun resurface--leitner-staleness-str (item)
+  "ITEM's staleness for display, or \"new\" if never read."
+  (if (= (resurface--get item :last-seen) 0)
+      "new"
+    (format "%.1fx" (resurface--item-staleness item))))
 
 (defconst resurface--leitner-front-buf "*Resurface: Leitner Review*"
   "Name of the front-card buffer shown before revealing the file.")
@@ -1377,14 +1703,17 @@ how many files are still due so the remaining backlog stays visible."
   (let* ((gname    (car pair))
          (item     (cdr pair))
          (path     (cdr (assq :path item)))
-         (box      (cdr (assq :box  item)))
-         (lr       (cdr (assq :last-reviewed item)))
+         (shelf    (resurface--get item :shelf))
+         (days     (resurface--shelf-days shelf))
+         (seen     (resurface--get item :last-seen))
          (reviewed (cdr (assq :reviewed resurface--leitner-session)))
          (total    (cdr (assq :total    resurface--leitner-session)))
-         (fname    (file-name-sans-extension (file-name-nondirectory path)))
-         (interval (resurface--leitner-box-days box))
-         (progress (resurface--leitner-item-evidence-str item))
-         (evidence (resurface--leitner-item-evidence-note item))
+         (heading  (and (resurface--heading-p item)
+                        (resurface--locate-heading gname item)))
+         (fname    (if (resurface--heading-p item)
+                       (resurface--get item :title)
+                     (file-name-sans-extension
+                      (file-name-nondirectory path))))
          (feynman  (resurface--leitner-group-feynman-p gname))
          (buf      (get-buffer-create resurface--leitner-front-buf)))
     (with-current-buffer buf
@@ -1403,17 +1732,24 @@ how many files are still due so the remaining backlog stays visible."
             (ins "\n")
             (ins (format "  Group:          %s%s\n" gname
                         (if feynman (propertize "  [Feynman mode]" 'face 'font-lock-keyword-face) "")))
-            (ins (format "  Box:            %d  (ideal ~%d day%s)\n"
-                         box interval (if (= interval 1) "" "s")))
-            (ins (format "  Last reviewed:  %s\n" (resurface--format-ts lr)))
-            (ins (format "  Confidence:     %s\n" (resurface--leitner-item-confidence-str item)))
-            (ins (format "  Evidence:       %s\n" progress))
-            (ins (format "                  %s\n" evidence) 'shadow)
+            (ins (format "  Shelf:          %s  (every %d days)\n" shelf days))
+            (ins (format "  Last seen:      %s\n" (resurface--format-ts seen)))
+            (ins (format "  Staleness:      %s\n"
+                         (resurface--leitner-staleness-str item)))
             (ins "\n\n")
             (ins (concat "  " fname) '(:weight bold :height 1.2))
+            (when (resurface--heading-p item)
+              (ins (format "\n  %s"
+                           (string-join
+                            (cons (file-name-nondirectory path)
+                                  (resurface--get item :outline-path))
+                            " > "))
+                   'shadow))
             (ins "\n\n\n")
             ;; The prompt line only appears when one is found in the file.
-            (let ((prompt (resurface--leitner-extract-prompt path)))
+            (let ((prompt (if (resurface--heading-p item)
+                              (plist-get heading :prompt)
+                            (resurface--leitner-extract-prompt path))))
               (when (and prompt (not (string-empty-p prompt)))
                 (ins "  Prompt / Question:\n" 'shadow)
                 (ins (format "  %s\n\n\n" prompt) '(:weight bold :height 1.1))))
@@ -1437,11 +1773,18 @@ how many files are still due so the remaining backlog stays visible."
 (defun resurface--leitner-front-open-note (item gname &optional front-buf)
   "Open the note file for ITEM/GNAME and enter review-minor-mode.
 Kills FRONT-BUF (Feynman buffer) if given and still live."
-  (let ((path (cdr (assq :path item))))
-    (find-file path)
+  (let ((heading (and (resurface--heading-p item)
+                      (resurface--locate-heading gname item))))
+    (find-file (resurface--get item :path))
+    (when heading
+      (resurface--reveal-heading heading))
     (setq-local resurface--leitner-review-item  item)
     (setq-local resurface--leitner-review-group gname)
     (resurface-leitner-review-minor-mode 1)
+    (when (and heading resurface-narrow-to-heading
+               (derived-mode-p 'org-mode))
+      (org-narrow-to-subtree)
+      (setq resurface--narrowed t))
     (when (and front-buf (buffer-live-p front-buf))
       (kill-buffer front-buf))
     (run-hooks 'resurface-leitner-before-review-hook)))
@@ -1459,19 +1802,11 @@ Kills FRONT-BUF (Feynman buffer) if given and still live."
       (resurface--leitner-front-open-note item gname fc))))
 
 (defun resurface--leitner-session-skip-current ()
-  "Record `skip' for the item at the head of the session queue and advance."
+  "Snooze the item at the head of the queue and advance."
   (unless resurface--leitner-session (user-error "Leitner: no active session"))
-  (let* ((queue (cdr (assq :queue resurface--leitner-session)))
-         (pair  (car queue))
-         (gname (car pair))
-         (item  (cdr pair))
-         (path  (cdr (assq :path item))))
-    (resurface--leitner-replace-item gname path
-                           (resurface--leitner-item-rate item 'skip))
-    (cl-incf (cdr (assq :reviewed resurface--leitner-session)))
-    (setcdr (assq :queue resurface--leitner-session) (cdr queue))
-    (message "Leitner: skipped '%s'." (file-name-nondirectory path))
-    (resurface--leitner-session-advance)))
+  (resurface--leitner-apply-to-head 'skip)
+  (message "Leitner: skipped for %d days." resurface-skip-days)
+  (resurface--leitner-session-advance))
 
 (defun resurface-leitner-front-skip ()
   "Skip the current front card without revealing."
@@ -1501,12 +1836,15 @@ Kills FRONT-BUF (Feynman buffer) if given and still live."
 ;;  Review Minor Mode: rating from within the note file
 
 (defvar-local resurface--leitner-review-item  nil "Item under review (buffer-local).")
-(defvar-local resurface--leitner-review-group nil "Group of the item under review (buffer-local).")
+(defvar-local resurface--leitner-review-group nil
+  "Group of the item under review (buffer-local).")
 
 (defvar resurface-leitner-review-minor-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c l f") #'resurface-leitner-rate-familiar)
-    (define-key map (kbd "C-c l u") #'resurface-leitner-rate-unfamiliar)
+    (define-key map (kbd "C-c l +") #'resurface-leitner-rate-bump-up)
+    (define-key map (kbd "C-c l -") #'resurface-leitner-rate-bump-down)
+    (define-key map (kbd "C-c l x") #'resurface-leitner-rate-park)
     (define-key map (kbd "C-c l p") #'resurface-leitner-rate-partial)
     (define-key map (kbd "C-c l r") #'resurface-leitner-rate-revised)
     (define-key map (kbd "C-c l s") #'resurface-leitner-rate-skip)
@@ -1527,21 +1865,29 @@ familiarity with it when done."
         (setq header-line-format (resurface--leitner-build-review-header))
         (add-hook 'kill-buffer-hook #'resurface--leitner-on-review-buffer-kill nil t))
     (kill-local-variable 'header-line-format)
+    (when resurface--narrowed
+      (widen)
+      (setq resurface--narrowed nil))
     (remove-hook 'kill-buffer-hook #'resurface--leitner-on-review-buffer-kill t)))
 
 (defun resurface--leitner-build-review-header ()
-  "Construct the header-line string for the file currently under review."
+  "Construct the header line for the item currently under review."
   (when (and resurface--leitner-review-item resurface--leitner-session)
-    (let ((box      (cdr (assq :box resurface--leitner-review-item)))
-          (conf     (resurface--leitner-item-confidence-str resurface--leitner-review-item))
-          (progress (resurface--leitner-item-evidence-str resurface--leitner-review-item))
+    (let ((item resurface--leitner-review-item)
           (reviewed (cdr (assq :reviewed resurface--leitner-session)))
           (total    (cdr (assq :total    resurface--leitner-session))))
       (concat
-       (propertize (format " LEITNER  %d/%d " (1+ reviewed) total) 'face '(:weight bold))
-       (propertize (format "  %s" resurface--leitner-review-group) 'face 'mode-line)
-       (propertize (format "  Box %d  Conf %s  [%s] " box conf progress) 'face '(:slant italic))
-       (propertize "    C-c l f Familiar   C-c l u Unfamiliar   C-c l p Partial   C-c l r Revised   C-c l s Skip   C-c l e Feynman   C-c l q Quit"
+       (propertize (format " LEITNER  %d/%d " (1+ reviewed) total)
+                   'face '(:weight bold))
+       (propertize (format "  %s" resurface--leitner-review-group)
+                   'face 'mode-line)
+       (propertize (format "  %s  seen %s  "
+                           (resurface--get item :shelf)
+                           (resurface--format-ts
+                            (resurface--get item :last-seen)))
+                   'face '(:slant italic))
+       (propertize (concat "  C-c l: f Reread  + Sooner  - Later  p Partial"
+                           "  r Revised  s Skip  x Park  e Feynman  q Quit")
                    'face '(:inherit shadow))))))
 
 (defun resurface--leitner-on-review-buffer-kill ()
@@ -1552,38 +1898,46 @@ familiarity with it when done."
 
 ;;;###autoload
 (defun resurface-leitner-rate-familiar ()
-  "Rate current review item FAMILIAR.
-Feeds the confidence engine; only enough consecutive Familiar evidence
-promotes the box, see \"The Familiarity Scheduler\" in the Commentary."
+  "Mark the current item as reread; it keeps its shelf."
   (interactive)
-  (resurface--leitner-session-record 'familiar))
+  (resurface--leitner-session-record 'reread))
 
 ;;;###autoload
-(defun resurface-leitner-rate-unfamiliar ()
-  "Rate current review item UNFAMILIAR.
-Feeds the confidence engine, only sustained Unfamiliar evidence demotes
-or resets the box, a single rating never does."
+(defun resurface-leitner-rate-bump-up ()
+  "Mark as reread and move to the next tighter shelf."
   (interactive)
-  (resurface--leitner-session-record 'unfamiliar))
+  (resurface--leitner-session-record 'bump-up))
+
+;;;###autoload
+(defun resurface-leitner-rate-bump-down ()
+  "Mark as reread and move to the next looser shelf."
+  (interactive)
+  (resurface--leitner-session-record 'bump-down))
+
+;;;###autoload
+(defun resurface-leitner-rate-park ()
+  "Park the current item, taking it out of rotation until unparked."
+  (interactive)
+  (resurface--leitner-session-record 'park))
 
 ;;;###autoload
 (defun resurface-leitner-rate-partial ()
   "Rate current review item PARTIAL: only read part of it, or ran out of time.
-Box untouched, the file marked paused and scheduled to come due again tomorrow."
+Shelf and last-seen date are untouched; it is offered again tomorrow."
   (interactive)
   (resurface--leitner-session-record 'partial))
 
 ;;;###autoload
 (defun resurface-leitner-rate-revised ()
   "Rate current review item REVISED: you revised or added to your notes.
-Unlike `resurface-leitner-rate-partial' the review counts as complete, the file
-returns on its normal box interval, new content and all."
+Unlike `resurface-leitner-rate-partial' this counts as a completed
+reread, and the item keeps its shelf."
   (interactive)
   (resurface--leitner-session-record 'revised))
 
 ;;;###autoload
 (defun resurface-leitner-rate-skip ()
-  "Skip current review item (keep its box and history)."
+  "Skip the current item for `resurface-skip-days' days."
   (interactive)
   (resurface--leitner-session-record 'skip))
 
@@ -1593,8 +1947,7 @@ returns on its normal box interval, new content and all."
   (interactive)
   (when (yes-or-no-p "Quit this Leitner session  (Progress so far is saved.)?")
     (resurface--leitner-feynman-cleanup)
-    (when resurface-leitner-review-minor-mode
-      (resurface-leitner-review-minor-mode -1))
+    (resurface--leitner-end-review-modes)
     (setq resurface--leitner-session nil)
     (resurface-save)
     (resurface-leitner)
@@ -1603,7 +1956,8 @@ returns on its normal box interval, new content and all."
 (defun resurface-leitner-review-help ()
   "Echo review keybindings in minibuffer."
   (interactive)
-  (message "Leitner: C-c l f Familiar   C-c l u Unfamiliar   C-c l p Partial   C-c l r Revised   C-c l s Skip   C-c l e Feynman   C-c l q Quit   C-c l ? Help"))
+  (message (concat "Leitner: C-c l f Reread  + Sooner  - Later  p Partial"
+                   "  r Revised  s Skip  x Park  e Feynman  q Quit  ? Help")))
 
 
 ;; ===========================================================================
@@ -1617,13 +1971,6 @@ returns on its normal box interval, new content and all."
 ;;  Either way, one attempt lives at a time and it is cleared whenever
 ;;  the session advances to a new item, so nothing bleeds between cards
 
-(defcustom resurface-leitner-feynman-heading "Feynman Attempts"
-  "Org heading under which saved Feynman attempts are appended.
-Created at the end of the note file, if it doesn't already have one,
-the first time an attempt is saved."
-  :type 'string
-  :group 'resurface)
-
 (defconst resurface--leitner-feynman-buf "*Resurface: Feynman Attempt*"
   "Name of the scratch buffer for a Feynman-style recall attempt.")
 
@@ -1633,6 +1980,8 @@ the first time an attempt is saved."
   "Path of the note file this Feynman scratch buffer belongs to.")
 (defvar-local resurface--leitner-feynman-item nil
   "Item this attempt is for, needed to reveal it once pending.")
+(defvar-local resurface--leitner-feynman-title nil
+  "Heading title this attempt is about, nil for a whole file.")
 (defvar-local resurface--leitner-feynman-group nil
   "Group name of the item this attempt is for.")
 (defvar-local resurface--leitner-feynman-pending-reveal nil
@@ -1674,25 +2023,31 @@ never carries over to the next card."
         (kill-buffer buf)
         (when (window-live-p win) (delete-window win))))))
 
-(defun resurface--leitner-feynman-append-to-note (note-buffer text)
-  "Append TEXT to NOTE-BUFFER under `resurface-leitner-feynman-heading'."
+(defun resurface--leitner-feynman-append-to-note (note-buffer text &optional title)
+  "Append TEXT to NOTE-BUFFER under `resurface-leitner-feynman-heading'.
+TITLE names the heading item the attempt is about."
   (with-current-buffer note-buffer
     (save-excursion
-      (goto-char (point-max))
-      (unless (save-excursion
-                (goto-char (point-min))
-                (re-search-forward
-                 (format "^\\*+[ \t]+%s[ \t]*$"
-                         (regexp-quote resurface-leitner-feynman-heading))
-                 nil t))
-        (goto-char (point-max))
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (if (re-search-forward
+             (format "^\\(\\*+\\)[ \t]+%s[ \t]*$"
+                     (regexp-quote resurface-leitner-feynman-heading))
+             nil t)
+            (let ((level (length (match-string 1))))
+              (if (re-search-forward
+                   (format "^\\*\\{1,%d\\} " level) nil t)
+                  (goto-char (match-beginning 0))
+                (goto-char (point-max))))
+          (goto-char (point-max))
+          (unless (bolp) (insert "\n"))
+          (insert (format "\n* %s\n" resurface-leitner-feynman-heading)))
         (unless (bolp) (insert "\n"))
-        (insert (format "\n* %s\n" resurface-leitner-feynman-heading)))
-      (goto-char (point-max))
-      (unless (bolp) (insert "\n"))
-      (insert (format "** [%s]\n%s\n"
-                      (format-time-string "%Y-%m-%d %a %H:%M")
-                      text)))
+        (insert (format "** [%s]%s\n%s\n"
+                        (format-time-string "%Y-%m-%d %a %H:%M")
+                        (if title (concat " " title) "")
+                        text))))
     (save-buffer)))
 
 (defun resurface--leitner-feynman-begin (item gname front-buf)
@@ -1707,9 +2062,11 @@ FRONT-BUF (the front card) is killed once the pad is up."
       (setq resurface--leitner-feynman-item            item
             resurface--leitner-feynman-group           gname
             resurface--leitner-feynman-source-path     path
+            resurface--leitner-feynman-title           (resurface--get item :title)
             resurface--leitner-feynman-source-buffer   nil
             resurface--leitner-feynman-pending-reveal  t)
-      (insert (format "# Feynman attempt (required): %s\n" (file-name-nondirectory path)))
+      (insert (format "# Feynman attempt (required): %s\n"
+                      (resurface--item-name item)))
       (insert "# From memory, in your own words, the note isn't open yet.\n")
       (insert "# C-c C-c saves this and reveals the note, side by side.\n")
       (insert "# C-c C-k reveals without saving.  C-c C-s skips this card.  C-c C-q quits.\n\n"))
@@ -1725,18 +2082,20 @@ FRONT-BUF (the front card) is killed once the pad is up."
     (user-error "Leitner: not currently reviewing a file"))
   (let* ((source-buf (current-buffer))
          (path       (buffer-file-name source-buf))
+         (item       resurface--leitner-review-item)
          (buf        (get-buffer-create resurface--leitner-feynman-buf))
          (fresh      (= (buffer-size buf) 0)))
     (with-current-buffer buf
       (when fresh (org-mode))
       (resurface-leitner-feynman-mode 1)
-      (setq resurface--leitner-feynman-source-buffer  source-buf
+      (setq resurface--leitner-feynman-title          (resurface--get item :title)
+            resurface--leitner-feynman-source-buffer  source-buf
             resurface--leitner-feynman-source-path    path
             resurface--leitner-feynman-item            nil
             resurface--leitner-feynman-group           nil
             resurface--leitner-feynman-pending-reveal  nil)
       (when fresh
-        (insert (format "# Feynman attempt: %s\n" (file-name-nondirectory path)))
+        (insert (format "# Feynman attempt: %s\n" (resurface--item-name item)))
         (insert "# From memory, in your own words, don't peek at the note.\n")
         (insert "# C-c C-c saves to the note and closes.  C-c C-k discards.\n\n")))
     (display-buffer
@@ -1784,7 +2143,8 @@ which is created at the end of the file the first time an attempt is saved."
         (progn
           (unless (string-empty-p text)
             (resurface--leitner-feynman-append-to-note
-             (find-file-noselect resurface--leitner-feynman-source-path) text))
+             (find-file-noselect resurface--leitner-feynman-source-path) text
+             resurface--leitner-feynman-title))
           (resurface--leitner-feynman-reveal-and-keep)
           (message "Feynman: %s"
                    (if (string-empty-p text) "revealed (nothing written)." "saved and revealed.")))
@@ -1792,7 +2152,9 @@ which is created at the end of the file the first time an attempt is saved."
         (user-error "Feynman: the original note buffer isn't open anymore"))
       (when (string-empty-p text)
         (user-error "Feynman: nothing written yet"))
-      (resurface--leitner-feynman-append-to-note resurface--leitner-feynman-source-buffer text)
+      (resurface--leitner-feynman-append-to-note
+       resurface--leitner-feynman-source-buffer text
+       resurface--leitner-feynman-title)
       (message "Feynman: attempt saved to %s"
                (file-name-nondirectory resurface--leitner-feynman-source-path))
       (resurface--leitner-feynman-cleanup))))
@@ -1821,17 +2183,18 @@ which is created at the end of the file the first time an attempt is saved."
 ;;  Dashboard, main entry point showing each group
 
 (defun resurface--leitner-menu-format ()
-  "Column format vector, box columns sized to `resurface-leitner-intervals'."
+  "Column format vector, one column per shelf in `resurface-shelves'."
   (vconcat
    (list (list "Group"  22 t)
          (list "FM"      3 t)
-         (list "Files"   7 t)
-         (list "Due"     5 t)
-         (list "Pause"   6 t)
+         (list "Items"   6 t)
+         (list "Ready"   6 t)
+         (list "Snooze"  7 t)
          (list "Next"    6 t))
-   (cl-loop for i from 1 to (resurface--leitner-num-boxes)
-            collect (list (format "B%d" i) 5 t))
-   (list (list "Grad" 5 t))))
+   (mapcar (lambda (name)
+             (list (capitalize name) (max 5 (1+ (length name))) t))
+           (resurface--shelf-names))
+   (list (list "Parked" 7 t))))
 
 (resurface--define-list-mode
  :mode              resurface-leitner-menu-mode
@@ -1845,8 +2208,9 @@ which is created at the end of the file the first time an attempt is saved."
  :keys (("RET" resurface-leitner-menu-view-group    "RET view")
         ("r"   resurface-leitner-menu-start-session "r review")
         ("s"   resurface-leitner-start-session      "s review-all")
-        ("G"   resurface-leitner-review-graduated   "G graduated")
+        ("P"   resurface-leitner-review-parked      "P parked")
         ("a"   resurface-leitner-add-file           "a add-file")
+        ("H"   resurface-add-org-headings           "H add-headings")
         ("A"   resurface-leitner-add-group          "A new-group")
         ("R"   resurface-leitner-menu-rename-group  "R rename")
         ("F"   resurface-leitner-menu-toggle-feynman "F feynman")
@@ -1858,35 +2222,39 @@ which is created at the end of the file the first time an attempt is saved."
 (defun resurface--leitner-menu-entries ()
   "Tabulated-list entries for the dashboard."
   (resurface--ensure-data)
-  (let ((nb (resurface--leitner-num-boxes)))
-    (mapcar
-     (lambda (gname)
-       (let* ((items  (resurface--leitner-group-items gname))
-              (n      (length items))
-              (active (seq-filter (lambda (it) (not (resurface--leitner-item-graduated-p it))) items))
-              (due    (length (seq-filter #'resurface--leitner-item-due-p active)))
-              (paused (length (seq-filter #'resurface--leitner-item-paused-p active)))
-              (next   (resurface--leitner-group-next-due-str active))
-              (grad   (- n (length active)))
-              (fm     (resurface--leitner-group-feynman-p gname))
-              (boxes  (make-vector nb 0)))
-         (dolist (item active)
-           (let ((b (1- (min nb (cdr (assq :box item))))))
-             (aset boxes b (1+ (aref boxes b)))))
-         (list gname
-               (vconcat
-                (list gname
-                      (if fm (propertize "F" 'face 'font-lock-keyword-face) "")
-                      (number-to-string n)
-                      (if (> due 0) (propertize (number-to-string due) 'face 'warning) "0")
-                      (if (> paused 0)
-                          (propertize (number-to-string paused) 'face 'font-lock-doc-face)
-                        "0")
-                      next)
-                (cl-loop for i from 0 below nb
-                         collect (number-to-string (aref boxes i)))
-                (list (if (> grad 0) (propertize (number-to-string grad) 'face 'success) "0"))))))
-     (resurface--leitner-group-names))))
+  (mapcar
+   (lambda (gname)
+     (let* ((items  (resurface--leitner-group-items gname))
+            (active (seq-remove #'resurface--leitner-item-parked-p items))
+            (ready  (seq-count #'resurface--item-eligible-p active))
+            (snooze (seq-count #'resurface--item-snoozed-p active))
+            (parked (- (length items) (length active))))
+       (list gname
+             (vconcat
+              (list gname
+                    (if (resurface--leitner-group-feynman-p gname)
+                        (propertize "F" 'face 'font-lock-keyword-face)
+                      "")
+                    (number-to-string (length items))
+                    (if (> ready 0)
+                        (propertize (number-to-string ready) 'face 'warning)
+                      "0")
+                    (number-to-string snooze)
+                    (resurface--leitner-group-next-due-str active))
+              (mapcar
+               (lambda (name)
+                 (number-to-string
+                  (seq-count
+                   (lambda (it)
+                     ;; unknown shelves count under the default one
+                     (equal name (if (assoc (resurface--get it :shelf)
+                                            resurface-shelves)
+                                     (resurface--get it :shelf)
+                                   resurface-default-shelf)))
+                   active)))
+               (resurface--shelf-names))
+              (list (number-to-string parked))))))
+   (resurface--leitner-group-names)))
 
 ;;;###autoload
 (defun resurface-leitner ()
@@ -1968,18 +2336,14 @@ which is created at the end of the file the first time an attempt is saved."
 ;; ===========================================================================
 ;;  Group Detail View  (file list + status for one group)
 
-(defvar-local resurface--leitner-gv-group nil "Group name this detail view is showing.")
-
 (defun resurface--leitner-gv-column-format ()
   "Column format vector for the group detail view."
   (vector
-   '("File"          32 t)
-   '("Box"            5 t)
-   '("Conf"            6 t)
-   '("Evid"            7 t)
-   '("Last Reviewed" 14 t)
-   '("Due in"        10 nil)
-   '("Due?"           5 nil)))
+   '("Item"       40 t)
+   '("Shelf"       7 t)
+   '("Last Seen"  11 t)
+   '("Staleness"   9 nil)
+   '("Status"     16 nil)))
 
 (resurface--define-list-mode
  :mode              resurface-leitner-group-view-mode
@@ -1989,23 +2353,24 @@ which is created at the end of the file the first time an attempt is saved."
  :help-command      resurface-leitner-gv-help
  :keys (("RET" resurface-leitner-gv-open-file  "RET open")
         ("r"   resurface-leitner-gv-reset-file "r reset")
+        ("s"   resurface-leitner-gv-set-shelf  "s shelf")
+        ("p"   resurface-leitner-gv-toggle-park "p park")
         ("d"   resurface-leitner-gv-remove-file "d remove")
         ("a"   resurface-leitner-gv-add-file   "a add")
+        ("H"   resurface-leitner-gv-add-headings "H headings")
         ("q"   quit-window                     "q close")
         ("?"   resurface-leitner-gv-help       nil)))
 
 (defun resurface--leitner-gv-build-header (group-name)
   "Header-line string for the GROUP-NAME detail view."
-  (let* ((items    (resurface--leitner-group-items group-name))
-         (n        (length items))
-         (grad     (length (seq-filter #'resurface--leitner-item-graduated-p items)))
-         (active   (- n grad))
-         (due      (length (seq-filter #'resurface--leitner-item-due-p items)))
-         (paused   (length (seq-filter #'resurface--leitner-item-paused-p items))))
+  (let* ((items  (resurface--leitner-group-items group-name))
+         (parked (seq-count #'resurface--leitner-item-parked-p items))
+         (ready  (seq-count #'resurface--item-eligible-p items)))
     (propertize
-     (format "  %s   |   %d active  %d graduated   |   %d due%s   |   RET open  r reset  d remove  a add  q close"
-             group-name active grad due
-             (if (> paused 0) (format "   |   %d paused" paused) ""))
+     (format (concat "  %s   |   %d active  %d parked   |   %d ready   |"
+                     "   RET open  s shelf  p park  r reset  d remove"
+                     "  a add  q close")
+             group-name (- (length items) parked) parked ready)
      'face 'mode-line)))
 
 (defun resurface--leitner-gv-refresh (group-name)
@@ -2013,42 +2378,26 @@ which is created at the end of the file the first time an attempt is saved."
   (setq header-line-format (resurface--leitner-gv-build-header group-name))
   (tabulated-list-print t))
 
+(defun resurface--leitner-status-str (item)
+  "Short status of ITEM for list views."
+  (cond ((resurface--leitner-item-parked-p item)
+         (propertize "Parked" 'face 'shadow))
+        ((resurface--item-eligible-p item)
+         (propertize "Ready" 'face 'warning))
+        (t (format "%s %dd"
+                   (if (resurface--item-snoozed-p item) "Snoozed" "In")
+                   (ceiling (resurface--item-days-until-eligible item))))))
+
 (defun resurface--leitner-gv-entries (group-name)
   "Tabulated-list entries for GROUP-NAME in group view."
   (mapcar
    (lambda (item)
-     (let* ((path   (cdr (assq :path item)))
-            (box    (cdr (assq :box  item)))
-            (lr     (cdr (assq :last-reviewed item)))
-            (grad   (cdr (assq :graduated item)))
-            (paused (resurface--leitner-item-paused-p item))
-            (due-p  (resurface--leitner-item-due-p item))
-            (days   (resurface--leitner-item-days-until-due item))
-            (conf   (resurface--leitner-item-confidence-str item))
-            (evid   (resurface--leitner-item-evidence-str item))
-            (due-str
-             (cond (grad       (propertize "—"       'face 'shadow))
-                   ((= lr 0)   (propertize "new"     'face 'warning))
-                   (paused     (propertize (if due-p "paused, due" (format "paused (%.0fd)" days))
-                                           'face 'font-lock-doc-face))
-                   (due-p      (propertize "overdue" 'face 'warning))
-                   (t          (format "%.0fd" days))))
-            (status
-             (cond (grad   (propertize "Grad" 'face 'success))
-                   (paused (propertize "Paused" 'face 'font-lock-doc-face))
-                   (due-p  (propertize "Yes"  'face 'warning))
-                   (t      "")))
-            (base-vec
-             (vector
-              (file-name-nondirectory path)
-              (if grad (propertize (number-to-string box) 'face 'shadow)
-                (number-to-string box))
-              conf
-              evid
-              (resurface--format-ts lr)
-              due-str
-              status)))
-       (list path base-vec)))
+     (list (resurface--item-key item)
+           (vector (resurface--item-label item)
+                   (resurface--get item :shelf)
+                   (resurface--format-ts (resurface--get item :last-seen))
+                   (resurface--leitner-staleness-str item)
+                   (resurface--leitner-status-str item))))
    (resurface--leitner-group-items group-name)))
 
 ;;;###autoload
@@ -2062,57 +2411,89 @@ which is created at the end of the file the first time an attempt is saved."
       (resurface-leitner-group-view-mode)
       (setq resurface--leitner-gv-group      group-name
             header-line-format     (resurface--leitner-gv-build-header group-name)
-            tabulated-list-entries (lambda () (resurface--leitner-gv-entries group-name)))
+            tabulated-list-entries
+            (lambda ()
+              (resurface--leitner-gv-entries resurface--leitner-gv-group)))
       (setq-local revert-buffer-function
                   (lambda (_a _n)
                     (setq tabulated-list-format (resurface--leitner-gv-column-format))
                     (tabulated-list-init-header)
-                    (resurface--leitner-gv-refresh group-name)))
+                    (resurface--leitner-gv-refresh resurface--leitner-gv-group)))
       (tabulated-list-print t))
     (switch-to-buffer buf)))
 
+(defun resurface--open-key (gname key)
+  "Open the item with KEY in group GNAME."
+  (let* ((item (resurface--leitner-find-item gname key))
+         (heading (and item (resurface--heading-p item)
+                       (file-exists-p (car key))
+                       (resurface--locate-heading gname item))))
+    (find-file (car key))
+    (when heading (resurface--reveal-heading heading))))
+
 (defun resurface-leitner-gv-open-file ()
-  "Open the file on the current detail-view line."
+  "Open the item on the current detail-view line."
   (interactive)
-  (let ((path (tabulated-list-get-id)))
-    (when path (find-file path))))
+  (let ((id (tabulated-list-get-id)))
+    (when id (resurface--open-key resurface--leitner-gv-group id))))
 
 (defun resurface-leitner-gv-remove-file ()
-  "Remove the file on the current line from the Leitner index."
+  "Remove the item on the current line from its group."
   (interactive)
-  (let* ((path  (tabulated-list-get-id))
-         (gname resurface--leitner-gv-group))
-    (when (and path
-               (yes-or-no-p (format "Remove '%s' from Leitner? "
-                                    (file-name-nondirectory path))))
-      (resurface--leitner-set-group-items
-       gname
-       (seq-remove (lambda (it) (equal (cdr (assq :path it)) path))
-                   (resurface--leitner-group-items gname)))
+  (let* ((id (tabulated-list-get-id))
+         (gname resurface--leitner-gv-group)
+         (item (and id (resurface--leitner-find-item gname id))))
+    (when (and item
+               (yes-or-no-p (format "Remove '%s'? "
+                                    (resurface--item-name item))))
+      ;; keep auto-sync from bringing it straight back
+      (when (resurface--heading-p item)
+        (resurface--ignore-heading gname (car id) (list (cdr id))))
+      (resurface--remove-item gname id)
       (resurface--persist)
       (resurface--leitner-gv-refresh gname)
       (resurface--leitner-maybe-refresh-dashboard)
-      (message "Leitner: removed '%s'." (file-name-nondirectory path)))))
+      (message "Leitner: removed '%s'." (resurface--item-name item)))))
+
+(defun resurface--leitner-gv-update (fn)
+  "Replace the item on this line with the result of calling FN on it."
+  (let* ((id (tabulated-list-get-id))
+         (gname resurface--leitner-gv-group)
+         (item (and id (resurface--leitner-find-item gname id))))
+    (unless item (user-error "Leitner: no item on current line"))
+    (resurface--leitner-replace-item gname id (funcall fn item))
+    (resurface--persist)
+    (resurface--leitner-gv-refresh gname)
+    (resurface--leitner-maybe-refresh-dashboard)))
 
 (defun resurface-leitner-gv-reset-file ()
-  "Reset the file on the current line to Box 1, reactivating it if graduated."
+  "Make the item on this line never-seen and active, keeping its shelf."
   (interactive)
-  (let* ((path  (tabulated-list-get-id))
-         (gname resurface--leitner-gv-group)
-         (item  (resurface--leitner-find-item gname path)))
-    (when (and item
-               (yes-or-no-p
-                (format (if (cdr (assq :graduated item))
-                            "Reactivate '%s' and reset to Box 1? "
-                          "Reset '%s' to Box 1? ")
-                        (file-name-nondirectory path))))
-      ;; This is the explicit "reset" action, not a rating, it always
-      ;; forces Box 1, clears :graduated, and clears the confidence history
-      (resurface--leitner-replace-item gname path (resurface--leitner-item-rate item 'reset))
-      (resurface--persist)
-      (resurface--leitner-gv-refresh gname)
-      (resurface--leitner-maybe-refresh-dashboard)
-      (message "Leitner: '%s' reset to Box 1 (active)." (file-name-nondirectory path)))))
+  (when (yes-or-no-p "Reset this item to never seen? ")
+    (resurface--leitner-gv-update
+     (lambda (item) (resurface--leitner-item-rate item 'reset)))))
+
+(defun resurface-leitner-gv-set-shelf ()
+  "Move the item on this line to another shelf."
+  (interactive)
+  (resurface--leitner-gv-update
+   (lambda (item)
+     (resurface--build-item
+      item :shelf (completing-read "Shelf: " (resurface--shelf-names)
+                                   nil t)))))
+
+(defun resurface-leitner-gv-toggle-park ()
+  "Park or unpark the item on this line."
+  (interactive)
+  (resurface--leitner-gv-update
+   (lambda (item)
+     (resurface--leitner-item-rate
+      item (if (resurface--leitner-item-parked-p item) 'unpark 'park)))))
+
+(defun resurface-leitner-gv-add-headings ()
+  "Add Org headings to the group shown in this detail view."
+  (interactive)
+  (resurface-add-org-headings resurface--leitner-gv-group))
 
 (defun resurface-leitner-gv-add-file ()
   "Add a file to the group shown in this detail view."
@@ -2122,45 +2503,47 @@ which is created at the end of the file the first time an attempt is saved."
 
 
 ;; ===========================================================================
-;;  Graduated Browser
+;;  Parked Browser
 ;;
-;; Lists every graduated file (across all groups, or just one) so you can
-;; check them manually and send anything shaky back to Box 1.  Files you
-;; don't touch here simply stay graduated.  An instantiation of
-;; `resurface--define-retirement-browser'.
+;; Lists every parked item so any of them can be sent back into rotation.
+;; Unparking keeps the last-seen date.
 
 (resurface--define-retirement-browser
- :mode                 resurface-leitner-graduated-mode
- :mode-map             resurface-leitner-graduated-mode-map
- :mode-lighter         "Resurface-Leitner-Grad"
- :filter-var           resurface--leitner-grad-group
- :browser-command      resurface-leitner-review-graduated
- :bring-back-command   resurface-leitner-grad-bring-back
- :help-command         resurface-leitner-grad-help
- :help-prefix          "Leitner graduated"
- :row-open-command     resurface-leitner-grad-open-file
- :row-open-fn          (lambda (_cid path) (find-file path))
+ :mode                 resurface-leitner-parked-mode
+ :mode-map             resurface-leitner-parked-mode-map
+ :mode-lighter         "Resurface-Parked"
+ :filter-var           resurface--leitner-parked-group
+ :browser-command      resurface-leitner-review-parked
+ :bring-back-command   resurface-leitner-parked-unpark
+ :help-command         resurface-leitner-parked-help
+ :help-prefix          "Leitner parked"
+ :row-open-command     resurface-leitner-parked-open-file
+ :row-open-fn          #'resurface--open-key
  :buffer-title-fn      (lambda (name)
-                         (if name (format "*Resurface: Leitner Graduated (%s)*" name)
-                           "*Resurface: Leitner Graduated*"))
+                         (if name (format "*Resurface: Parked (%s)*" name)
+                           "*Resurface: Parked*"))
  :collection-label     "Group"
- :item-label           "File"
- :state-label          "Graduated"
- :noun                 "file"
- :state-verb           "graduated"
- :pairs-fn             #'resurface--leitner-graduated-pairs
+ :item-label           "Item"
+ :state-label          "Last Seen"
+ :noun                 "item"
+ :state-verb           "parked"
+ :pairs-fn             #'resurface--leitner-parked-pairs
  :collection-names-fn  #'resurface--leitner-group-names
  :collection-name-fn   #'identity
- :item-display-fn      (lambda (item) (file-name-nondirectory (cdr (assq :path item))))
- :item-key-fn          (lambda (item) (cdr (assq :path item)))
- :timestamp-fn         (lambda (item) (cdr (assq :graduated item)))
+ :item-display-fn      #'resurface--item-label
+ :item-key-fn          #'resurface--item-key
+ :timestamp-fn         (lambda (item) (resurface--get item :last-seen))
  :find-item-fn         #'resurface--leitner-find-item
  :replace-item-fn      #'resurface--leitner-replace-item
- :bring-back-fn        (lambda (item) (resurface--leitner-item-rate item 'reset))
+ :bring-back-fn        (lambda (item)
+                         (resurface--leitner-item-rate item 'unpark))
  :success-message-fn   (lambda (item)
-                         (format "Leitner: '%s' is back in the rotation at Box 1."
-                                 (file-name-nondirectory (cdr (assq :path item)))))
+                         (format "Leitner: '%s' is back in rotation."
+                                 (resurface--item-name item)))
  :refresh-dashboard-fn #'resurface--leitner-maybe-refresh-dashboard)
+
+(define-obsolete-function-alias 'resurface-leitner-review-graduated
+  #'resurface-leitner-review-parked "0.4.0")
 
 
 ;; ===========================================================================
@@ -2189,10 +2572,10 @@ added back on top so line motion still feels like evil."
   (resurface--evil-tabulated-compat
    '(resurface-leitner-menu-mode
      resurface-leitner-group-view-mode
-     resurface-leitner-graduated-mode)
+     resurface-leitner-parked-mode)
    (list resurface-leitner-menu-mode-map
          resurface-leitner-group-view-mode-map
-         resurface-leitner-graduated-mode-map))
+         resurface-leitner-parked-mode-map))
   (evil-set-initial-state 'resurface-leitner-front-mode 'emacs)  ; SPC/s also live in evil-motion-state-map
   (evil-make-overriding-map resurface-leitner-review-minor-mode-map 'normal)
   (add-hook 'resurface-leitner-review-minor-mode-hook #'evil-normalize-keymaps))

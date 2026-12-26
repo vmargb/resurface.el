@@ -3,15 +3,18 @@
 #+DESCRIPTION: Resurface material for review using a modified Leitner box system.
 #+LICENSE: GPL-3.0-or-later
 
-Resurface is an Emacs package that keeps long-form linear notes familiar over time through scheduled rereading.
+Resurface is an Emacs package that keeps long-form linear notes familiar over time through scheduled *rereading*.
 
-Unlike traditional spaced-repetition/active-recall systems, =Resurface= is designed for the process of rebuilding familiarity with large org notes that go away to die. This is *not* a flashcard app, it's rereading app for all your important notes.
+Unlike traditional spaced-repetition/active-recall systems, =Resurface= is designed for the process of rebuilding familiarity with large org notes that go away to die. Therefore it is *not* a flashcard app, it's a rereading app for all your important notes.
 
 -----
 
 * Features
-- *Familiarity-Based Scheduling:* Rates notes by using a unique familiary-based scheduler designed for long-form material, borrowing ideas from the Leitner box system and SM-2 algorithm.
-- *Cloze-Deletions:* Mask important text spans you still want to recall with ~{{example}}~ when the cursor moves over them (or with =resurface-cloze-reveal-all=)
+- *Priority shelves:* Every item sits on a shelf that sets how often you'd like to see it. No confidence scores, stability or graduation.
+- *Break-tolerant:* Take a week or six months off. No due dates pile up like in anki and nothing resets, a session just serves a small batch of the stalest items.
+- *Files or headings:* Track a whole note, which splits individual Org headings that are opened and reread on their own.
+- *Your notes stay yours:* Scheduling data lives in a separate JSON file. Notes are only modified if you add a =#+LEITNER_PROMPT:= or save a Feynman attempt.
+- *Cloze-Deletions:* Mask important text spans you may still want to recall with ~{{example}}~ when the cursor moves over them (or with =resurface-cloze-reveal-all=)
 
 -----
 
@@ -27,13 +30,58 @@ Requires Emacs 29+. Add the following to your ~init.el~:
 
 -----
 
-* Core Leitner Mode
+* Core Mode
 
-** Review Ratings
-- *Familiar / Unfamiliar:* Standard review ratings that update long-term confidence.
-- *Partial:* For long files. Pauses the document and resumes it tomorrow (pairs well with ~save-place-mode~).
-- *Revised:* Used when editing/adding new content. Completes the review without altering box schedule.
-- *Skip:* Leaves the file in its current box without updating schedule.
+The commands keep their =leitner= names, although there are no boxes any more.
+
+** Quick Start
+1. =M-x resurface-leitner-add-group= to create a group.
+2. Add notes: =M-x resurface-leitner-add-file= for a whole file (from Dired it adds all marked files), or =M-x resurface-add-org-headings= for headings.
+3. =M-x resurface-leitner-start-session= to reread (=C-u= limits it to one group).
+4. On the front card press =SPC= to open the note, =s= to skip it, or =q= to quit.
+
+** Shelves
+| Shelf | Offered again after |
+|-------+---------------------|
+| pin   | 7 days              |
+| warm  | 30 days (default)   |
+| cool  | 90 days             |
+| deep  | 240 days            |
+
+** Review Actions
+| Key       | Action  | What it does                                                        |
+|-----------+---------+---------------------------------------------------------------------|
+| =C-c l f= | Reread  | Done. Same shelf.                                                   |
+| =C-c l += | Sooner  | Done, and move one shelf tighter.                                   |
+| =C-c l -= | Later   | Done, and move one shelf looser.                                    |
+| =C-c l r= | Revised | For when you edited the note. Counts as a reread, same shelf.       |
+| =C-c l p= | Partial | Come back tomorrow (pairs well with ~save-place-mode~).             |
+| =C-c l s= | Skip    | Out of the queue for 3 days. Last-seen date unchanged.              |
+| =C-c l x= | Park    | Out of rotation until you unpark it. Nothing is parked automatically. |
+| =C-c l e= | Feynman | Write an attempt from memory.                                       |
+| =C-c l q= | Quit    | End the session. Progress is saved.                                 |
+| =C-c l ?= | Help    | Show these keys.                                                    |
+
+** Org Headings
+=M-x resurface-add-org-headings= offers two modes:
+
+- *All up to a level:* adds every heading down to the level you choose (=0= for every level) and tracks the file, so =resurface-healthcheck= can pick up headings you write later.
+- *Pick:* choose headings by hand, separated with =;;=. The file is not tracked for new headings.
+
+=M-x resurface-add-heading-at-point= adds just the one you're on.
+
+During review the file is opened at the heading and narrowed to its subtree. For a heading's prompt, set a =:LEITNER_PROMPT:= property in its drawer.
+
+A heading is identified by its =CUSTOM_ID= or =ID= if it has one, and otherwise by its outline path and title. Resurface never adds these to your file. *If you rename a heading that has neither, sessions skip it until you run* =M-x resurface-healthcheck=, so give headings an ID if you retitle them often.
+
+** Healthcheck
+=M-x resurface-healthcheck= reconciles the index with your files:
+
+- *Missing files:* remap or prune.
+- *Moved, renamed or deleted headings:* remap to the suggested match, pick one manually, or prune. Remapping keeps the shelf and last-seen date.
+- *New headings in tracked files:* add them, or ignore them for good.
+
+Every prompt about something missing or new also lets you skip.
 
 ** Feynman Attempts
 Two ways to use this, both optional at the group level:
@@ -43,38 +91,39 @@ Two ways to use this, both optional at the group level:
 
 Either way, only one attempt is kept in flight, and it's cleared automatically whenever the session moves to the next card.
 
-** Keybindings
-| Keybinding                             | Command                            | Description                              |
-|----------------------------------------+------------------------------------+------------------------------------------|
-| ~M-x resurface-leitner~                  | ~resurface-leitner~                  | Open the group dashboard.                |
-| ~M-x resurface-leitner-add-group~        | ~resurface-leitner-add-group~        | Add a new group.                         |
-| ~M-x resurface-leitner-add-file~         | ~resurface-leitner-add-file~         | Add current buffer to a group.           |
-| ~M-x resurface-leitner-start-session~    | ~resurface-leitner-start-session~    | Start a review session for due files.    |
-| ~M-x resurface-leitner-review-graduated~ | ~resurface-leitner-review-graduated~ | Browse graduated files (reset to Box 1). |
-| ~M-x resurface-leitner-healthcheck~      | ~resurface-leitner-healthcheck~      | Resolve deleted/renamed/moved files.     |
-| ~F~ on a dashboard line                | ~resurface-leitner-menu-toggle-feynman~ | Toggle Feynman mode for that group.      |
+** Dashboard and List Views
+Open the dashboard with =M-x resurface-leitner=. Press =?= in any view for its keys.
+
+| View      | Keys                                                                                                        |
+|-----------+-------------------------------------------------------------------------------------------------------------|
+| Dashboard | =RET= view, =r= review group, =s= review all, =a= add file, =H= add headings, =A= new group                 |
+| Dashboard | =R= rename, =F= Feynman mode, =d= delete group, =P= parked, =S= save                                        |
+| Group     | =RET= open, =s= set shelf, =p= park/unpark, =r= reset to never read, =d= remove, =a= add file, =H= headings |
+| Parked    | =RET= open, =r= unpark (keeps the last-seen date)                                                           |
 
 ** Customization & Tuning
 #+BEGIN_SRC emacs-lisp
 (setq resurface-index-file "~/notes/.resurface-index.json")
-(setq resurface-leitner-intervals [1 2 4 8 16 32])
 (setq resurface-leitner-default-group "General")
 
-;; optional: optional question prompts via #+LEITNER_PROMPT: header
-;; scheduler tuning (optional)
-(setq resurface-leitner-ema-alpha-min 0.15)
-(setq resurface-leitner-ema-alpha-max 0.65)
-(setq resurface-leitner-min-reviews 3)
-(setq resurface-leitner-min-reviews-box-decay 0.25)
-(setq resurface-leitner-variance-weight 1.0)
-(setq resurface-leitner-promote-threshold 0.80)
-(setq resurface-leitner-threshold-decay 0.15)
-(setq resurface-leitner-promote-threshold-floor 0.30)
-(setq resurface-leitner-demote-threshold -0.40)
-(setq resurface-leitner-demote-max-drop 3)
-(setq resurface-leitner-interval-tolerance 0.20)
-(setq resurface-leitner-workload-weight 1.0)
+;; shelves, tightest first, as (NAME . DAYS)
+(setq resurface-shelves '(("pin" . 7) ("warm" . 30) ("cool" . 90) ("deep" . 240)))
+(setq resurface-default-shelf "warm")
+
+;; sessions
+(setq resurface-leitner-session-max-items 8)  ; nil for no limit
+(setq resurface-skip-days 3)
+(setq resurface-never-seen-staleness 3.0)     ; higher shows new items sooner
+(setq resurface-staleness-jitter 0.1)         ; 0 for a fixed order
+
+;; headings
+(setq resurface-narrow-to-heading t)
+(setq resurface-healthcheck-auto-add nil)     ; t adds new headings without asking
+
+(setq resurface-leitner-feynman-heading "Feynman Attempts")
 #+END_SRC
+
+There are also two hooks, =resurface-leitner-before-review-hook= and =resurface-leitner-after-session-hook=.
 
 -----
 
@@ -104,21 +153,11 @@ Mask text regions formatted like ~{{cloze}}~. Text is hidden behind placeholders
 
 -----
 
-* Technical Details: How the Familiarity Scheduler Works
+* Technical Details: How Scheduling Works
 
-A very simplified explanation of the scheduler:
+1. *Eligibility:* An item can be offered when it isn't parked or snoozed, and a full shelf cadence has passed since you last read it (or you never have).
+2. *Staleness:* Time since last read divided by the shelf's cadence. A =warm= item read 60 days ago scores 2.0. Never-read items score 3.0 by default.
+3. *Small batches:* A session takes the stalest eligible items, up to 8, with a little random jitter so the order doesn't calcify.
 
-1. *Confidence Scoring:* Ratings shift a file's confidence score (-1.0 to +1.0).
-2. *Time-Aware Weighting:* Ratings after long gaps carry significantly more weight than ratings shortly after a previous review.
-3. *Gradual Promotion & Adaptive Demotion:* Files move up boxes only after reaching a confidence threshold over multiple reviews. Demotions drop files proportionally to the drop in confidence rather than resetting blindly(like traditional Leitner does)
-4. *Load balancing:* The system shifts reviews using a smart day picker, to avoid daily review spikes.
+No due dates are stored, so there is no backlog to work off.
 
------
-
-* Changelog
-- *v0.3.1:* Optional feynman-technique mode for studying hard subjects. Explain from memory in a scratchpad before revealing note.
-- *v0.3.0:* Improved with Exponential Moving Average (EMA) scheduler with time-aware confidence and adaptive demotions.
-- *v0.2.2:* Incremental Reading mode (~resurface-ir.el~) added, since removed.
-- *v0.2.1:* Added Cloze deletions (~resurface-cloze.el~).
-- *v0.2.0:* Full engine rewrite around the Familiarity Scheduler.
-- *v0.1.0:* Initial release with standard Leitner mechanics.
